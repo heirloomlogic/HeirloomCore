@@ -36,16 +36,28 @@ extension View {
     /// dismissing a modal sheet) and automatically cancels if the scene moves
     /// to `.background`. Safe no-op on tvOS and watchOS.
     ///
-    /// - Parameter controller: Shared ``ReviewPromptController``.
+    /// `canPresent` is checked when a prompt is scheduled and again after
+    /// ``ReviewPromptConfiguration/presentationDelay``, right before the prompt
+    /// is recorded. Return `false` while a sheet, popover, or error is showing,
+    /// or while an AppKit-hosted window is hidden; the queued prompt is then
+    /// cancelled without recording a prompt date or using annual quota.
+    ///
+    /// - Parameters:
+    ///   - controller: Shared ``ReviewPromptController``.
+    ///   - canPresent: Optional readiness check evaluated on the main actor.
     /// - Returns: A view wired to present StoreKit review prompts.
-    public func reviewPrompt(controller: ReviewPromptController) -> some View {
-        modifier(ReviewPromptModifier(controller: controller))
+    public func reviewPrompt(
+        controller: ReviewPromptController,
+        canPresent: (@MainActor () -> Bool)? = nil
+    ) -> some View {
+        modifier(ReviewPromptModifier(controller: controller, canPresent: canPresent))
             .environment(\.reviewPromptController, controller)
     }
 }
 
 private struct ReviewPromptModifier: ViewModifier {
     let controller: ReviewPromptController
+    let canPresent: (@MainActor () -> Bool)?
 
     #if canImport(StoreKit) && (os(iOS) || os(macOS) || os(visionOS))
     @Environment(\.requestReview) private var requestReview
@@ -80,22 +92,14 @@ private struct ReviewPromptModifier: ViewModifier {
                     return
                 }
                 guard let promptID = controller.pendingPromptID else { return }
-                let delay = controller.configuration.presentationDelay
-                if delay > .zero {
-                    do {
-                        try await Task.sleep(for: delay)
-                    } catch {
-                        return
-                    }
-                }
-                let phaseAfterDelay = livePhase.currentOrFallback(currentPhase)
-                guard !Task.isCancelled,
-                    phaseAfterDelay == .active,
-                    controller.consumePendingPrompt(id: promptID)
-                else {
-                    return
-                }
-                requestReview()
+                let livePhase = self.livePhase
+                let requestReview = self.requestReview
+                _ = await controller.presentScheduledPrompt(
+                    id: promptID,
+                    phaseAfterDelay: { livePhase.currentOrFallback(currentPhase) },
+                    canPresent: canPresent,
+                    requestReview: { requestReview() }
+                )
             }
     }
     #else

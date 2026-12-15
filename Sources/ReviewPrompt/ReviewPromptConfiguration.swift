@@ -16,9 +16,17 @@ public struct ReviewPromptConfiguration: Sendable, Equatable, Hashable {
 
     private static let maxConfigurableDuration: Duration = .seconds(36_500 * 86_400)
 
-    /// Minimum recorded launches before prompting (clamped to at least `2` so
-    /// launch #1 is never eligible).
+    /// Minimum recorded launches before prompting. Clamped to at least `2` so
+    /// launch #1 is never eligible, unless ``minimumActiveDays`` is `2` or more,
+    /// in which case `0` and `1` are allowed: two distinct calendar days already
+    /// rule out prompting on the first day of use.
     public let minimumLaunchCount: Int
+    /// Minimum distinct local calendar days recorded with
+    /// ``ReviewPromptController/recordActiveDay(in:)`` before prompting
+    /// (clamped to `0...30`, the number of days ``ReviewPromptHistory`` retains).
+    /// Suits long-running apps, such as macOS menu-bar apps, that are launched
+    /// rarely but used daily.
+    public let minimumActiveDays: Int
     /// Minimum positive engagement events required since install or the last
     /// review prompt (clamped to at least `1`).
     public let minimumPositiveEvents: Int
@@ -30,7 +38,9 @@ public struct ReviewPromptConfiguration: Sendable, Equatable, Hashable {
     /// (clamped to at least `1`).
     public let maxPromptsPerYear: Int
     /// When `true`, suppresses additional prompts for an app version that was
-    /// already prompted.
+    /// already prompted. When the app version string is empty or whitespace
+    /// (for example a missing `CFBundleShortVersionString`), this gate is
+    /// skipped; ``cooldown`` and ``maxPromptsPerYear`` still apply.
     public let promptOncePerVersion: Bool
     /// Minimum cooldown after a paywall interaction before prompting.
     public let paywallCooldown: Duration
@@ -43,7 +53,10 @@ public struct ReviewPromptConfiguration: Sendable, Equatable, Hashable {
     /// Creates a review-prompt throttling configuration.
     ///
     /// - Parameters:
-    ///   - minimumLaunchCount: Minimum launches required (clamped to `>= 2`).
+    ///   - minimumLaunchCount: Minimum launches required (clamped to `>= 2`, or
+    ///     `>= 0` when `minimumActiveDays >= 2`).
+    ///   - minimumActiveDays: Minimum distinct calendar days with recorded
+    ///     activity (clamped to `0...30`).
     ///   - minimumPositiveEvents: Minimum positive events required (clamped to `>= 1`).
     ///   - minimumTimeSinceFirstLaunch: Minimum age since first launch (clamped to `[0, 36500 days]`).
     ///   - cooldown: Minimum interval between prompts (clamped to `[0, 36500 days]`).
@@ -54,6 +67,7 @@ public struct ReviewPromptConfiguration: Sendable, Equatable, Hashable {
     ///   - presentationDelay: Delay after active scene confirmation before requesting review.
     public init(
         minimumLaunchCount: Int = 3,
+        minimumActiveDays: Int = 0,
         minimumPositiveEvents: Int = 3,
         minimumTimeSinceFirstLaunch: Duration = .seconds(3 * 86_400),
         cooldown: Duration = .seconds(120 * 86_400),
@@ -63,7 +77,9 @@ public struct ReviewPromptConfiguration: Sendable, Equatable, Hashable {
         errorCooldown: Duration = .seconds(86_400),
         presentationDelay: Duration = .milliseconds(600)
     ) {
-        self.minimumLaunchCount = max(2, minimumLaunchCount)
+        let clampedActiveDays = min(max(0, minimumActiveDays), ReviewPromptHistory.maxRetainedActiveDays)
+        self.minimumActiveDays = clampedActiveDays
+        self.minimumLaunchCount = max(clampedActiveDays >= 2 ? 0 : 2, minimumLaunchCount)
         self.minimumPositiveEvents = max(1, minimumPositiveEvents)
         self.minimumTimeSinceFirstLaunch = Self.clampDuration(minimumTimeSinceFirstLaunch)
         self.cooldown = Self.clampDuration(cooldown)

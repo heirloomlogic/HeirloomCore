@@ -28,10 +28,14 @@ public enum ReviewPromptEligibility: Sendable, Equatable, Hashable {
     /// The backing store could not be read (for example a locked Keychain
     /// before first unlock); prompting fails closed to avoid resetting history.
     case storeUnreadable
+    /// Prompting is turned off with ``ReviewPromptController/isEnabled``.
+    case disabled
     /// Suppresses prompting for the remainder of the current app session.
     case suppressedForSession
     /// Fewer launches have been recorded than required.
     case insufficientLaunches(current: Int, required: Int)
+    /// Fewer distinct calendar days with activity have been recorded than required.
+    case insufficientActiveDays(current: Int, required: Int)
     /// Not enough time has passed since the first recorded launch.
     case insufficientTimeSinceFirstLaunch(remaining: Duration)
     /// Fewer positive events have been recorded since the last prompt than required.
@@ -55,6 +59,8 @@ public enum ReviewPromptEligibility: Sendable, Equatable, Hashable {
 public struct ReviewPromptHistory: Codable, Sendable, Equatable, Hashable {
     static let rollingYearSeconds: TimeInterval = 365 * 86_400
     static let maxRetainedPromptDates = 32
+    /// Number of most recent distinct days kept in ``activeDays``.
+    public static let maxRetainedActiveDays = 30
 
     /// Total recorded app launches.
     public var launchCount: Int
@@ -72,6 +78,9 @@ public struct ReviewPromptHistory: Codable, Sendable, Equatable, Hashable {
     public var lastPaywallInteractionAt: Date?
     /// Timestamp of the most recent error recorded for suppression, if any.
     public var lastErrorAt: Date?
+    /// Distinct local calendar days with recorded activity, as sorted Gregorian
+    /// `YYYY-MM-DD` stamps, keeping the newest ``maxRetainedActiveDays``.
+    public private(set) var activeDays: [String]
 
     private enum CodingKeys: String, CodingKey {
         case launchCount
@@ -82,6 +91,7 @@ public struct ReviewPromptHistory: Codable, Sendable, Equatable, Hashable {
         case lastPromptedVersion
         case lastPaywallInteractionAt
         case lastErrorAt
+        case activeDays
     }
 
     /// Creates a review-prompt history record.
@@ -93,7 +103,8 @@ public struct ReviewPromptHistory: Codable, Sendable, Equatable, Hashable {
         promptDates: [Date] = [],
         lastPromptedVersion: String? = nil,
         lastPaywallInteractionAt: Date? = nil,
-        lastErrorAt: Date? = nil
+        lastErrorAt: Date? = nil,
+        activeDays: [String] = []
     ) {
         self.launchCount = max(0, launchCount)
         self.firstLaunchAt = firstLaunchAt
@@ -103,6 +114,7 @@ public struct ReviewPromptHistory: Codable, Sendable, Equatable, Hashable {
         self.lastPromptedVersion = lastPromptedVersion
         self.lastPaywallInteractionAt = lastPaywallInteractionAt
         self.lastErrorAt = lastErrorAt
+        self.activeDays = Self.normalizedActiveDays(activeDays)
     }
 
     /// Decodes persisted history with defaults for forward compatibility.
@@ -128,6 +140,9 @@ public struct ReviewPromptHistory: Codable, Sendable, Equatable, Hashable {
             forKey: .lastPaywallInteractionAt
         )
         self.lastErrorAt = try container.decodeIfPresent(Date.self, forKey: .lastErrorAt)
+        self.activeDays = Self.normalizedActiveDays(
+            try container.decodeIfPresent([String].self, forKey: .activeDays) ?? []
+        )
     }
 
     /// Evaluates eligibility against `configuration` at `now` for `appVersion`.
@@ -146,6 +161,13 @@ public struct ReviewPromptHistory: Codable, Sendable, Equatable, Hashable {
             return .insufficientLaunches(
                 current: launchCount,
                 required: configuration.minimumLaunchCount
+            )
+        }
+
+        if activeDays.count < configuration.minimumActiveDays {
+            return .insufficientActiveDays(
+                current: activeDays.count,
+                required: configuration.minimumActiveDays
             )
         }
 
@@ -193,6 +215,8 @@ public struct ReviewPromptHistory: Codable, Sendable, Equatable, Hashable {
             )
         }
 
+        // An empty version cannot be compared, so the per-version gate is
+        // skipped; cooldown and the annual cap below still bound prompting.
         let normalizedVersion = appVersion.trimmingCharacters(in: .whitespacesAndNewlines)
         if configuration.promptOncePerVersion,
             !normalizedVersion.isEmpty,
@@ -230,6 +254,7 @@ public struct ReviewPromptHistory: Codable, Sendable, Equatable, Hashable {
             date.timeIntervalSince(existing) < Self.rollingYearSeconds
         }
         updatedDates.append(date)
+        updatedDates.sort()
         if updatedDates.count > Self.maxRetainedPromptDates {
             updatedDates.removeFirst(updatedDates.count - Self.maxRetainedPromptDates)
         }
@@ -239,6 +264,55 @@ public struct ReviewPromptHistory: Codable, Sendable, Equatable, Hashable {
         if !normalizedVersion.isEmpty {
             lastPromptedVersion = normalizedVersion
         }
+    }
+
+    /// Adds `stamp` to ``activeDays``.
+    ///
+    /// - Returns: `true` when `stamp` is new and still within the retained window.
+    mutating func recordActiveDay(_ stamp: String) -> Bool {
+        guard !activeDays.contains(stamp) else { return false }
+        let updated = Self.normalizedActiveDays(activeDays + [stamp])
+        guard updated.contains(stamp) else { return false }
+        activeDays = updated
+        return true
+    }
+
+    /// Locale-independent Gregorian `YYYY-MM-DD` stamp for `date` in `timeZone`.
+    static func dayStamp(for date: Date, in timeZone: TimeZone) -> String {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        let components = calendar.dateComponents([.year, .month, .day], from: date)
+        return "\(padded(components.year ?? 0, width: 4))-\(padded(components.month ?? 1, width: 2))-"
+            + padded(components.day ?? 1, width: 2)
+    }
+
+    private static func padded(_ value: Int, width: Int) -> String {
+        let digits = String(abs(value))
+        return String(repeating: "0", count: max(0, width - digits.count)) + digits
+    }
+
+    private static func normalizedActiveDays(_ stamps: [String]) -> [String] {
+        let sorted = Set(stamps.filter(isValidDayStamp)).sorted()
+        return Array(sorted.suffix(maxRetainedActiveDays))
+    }
+
+    private static func isValidDayStamp(_ stamp: String) -> Bool {
+        let bytes = Array(stamp.utf8)
+        guard bytes.count == 10, bytes[4] == UInt8(ascii: "-"), bytes[7] == UInt8(ascii: "-") else {
+            return false
+        }
+        func number(_ range: Range<Int>) -> Int? {
+            var value = 0
+            for byte in bytes[range] {
+                guard (UInt8(ascii: "0")...UInt8(ascii: "9")).contains(byte) else { return nil }
+                value = value * 10 + Int(byte - UInt8(ascii: "0"))
+            }
+            return value
+        }
+        guard let month = number(5..<7), let day = number(8..<10), number(0..<4) != nil else {
+            return false
+        }
+        return (1...12).contains(month) && (1...31).contains(day)
     }
 
     private static func remainingDuration(
