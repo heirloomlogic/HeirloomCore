@@ -58,6 +58,11 @@ public final class ReviewPromptController {
     private let platformSupported: Bool
     private let sleep: @Sendable (Duration) async throws -> Void
     private var isStoreUnreadable = false
+    private var hasPendingReset = false
+    private var pendingPaywallInteractionAt: Date?
+    private var pendingErrorAt: Date?
+
+    private var hasPendingCooldowns: Bool { pendingPaywallInteractionAt != nil || pendingErrorAt != nil }
 
     /// Creates a review-prompt controller hydrated from `store`.
     ///
@@ -114,8 +119,8 @@ public final class ReviewPromptController {
     /// Records an app launch, initializing `firstLaunchAt` on launch #1, and
     /// persists the updated history.
     public func recordLaunch() {
-        rehydrateIfStoreWasUnreadable()
-        guard !isStoreUnreadable else { return }
+        reconcileStoreState()
+        guard !isStoreUnreadable, !hasPendingReset else { return }
         let (nextLaunchCount, overflowed) = history.launchCount.addingReportingOverflow(1)
         history.launchCount = overflowed ? .max : nextLaunchCount
         if history.firstLaunchAt == nil {
@@ -137,8 +142,8 @@ public final class ReviewPromptController {
         requestReviewIfEligible shouldRequest: Bool = false
     ) -> Bool {
         guard count > 0 else { return false }
-        rehydrateIfStoreWasUnreadable()
-        guard !isStoreUnreadable else { return false }
+        reconcileStoreState()
+        guard !isStoreUnreadable, !hasPendingReset else { return false }
         let (nextTotal, overflowTotal) = history.positiveEventCount.addingReportingOverflow(count)
         history.positiveEventCount = overflowTotal ? .max : nextTotal
         let (nextSince, overflowSince) = history.positiveEventsSinceLastPrompt
@@ -153,22 +158,20 @@ public final class ReviewPromptController {
     /// prompt and suppressing review prompts for
     /// ``ReviewPromptConfiguration/paywallCooldown``.
     public func recordPaywallInteraction() {
-        pendingPromptID = nil
-        rehydrateIfStoreWasUnreadable()
-        guard !isStoreUnreadable else { return }
-        history.lastPaywallInteractionAt = now()
-        persistHistory()
+        recordCooldown(
+            historyKeyPath: \.lastPaywallInteractionAt,
+            pendingKeyPath: \.pendingPaywallInteractionAt
+        )
     }
 
     /// Records a user-facing or operation error, cancelling any queued prompt
     /// and suppressing review prompts for
     /// ``ReviewPromptConfiguration/errorCooldown``.
     public func recordError() {
-        pendingPromptID = nil
-        rehydrateIfStoreWasUnreadable()
-        guard !isStoreUnreadable else { return }
-        history.lastErrorAt = now()
-        persistHistory()
+        recordCooldown(
+            historyKeyPath: \.lastErrorAt,
+            pendingKeyPath: \.pendingErrorAt
+        )
     }
 
     /// Suppresses prompting for the current in-memory session and cancels any
@@ -187,8 +190,8 @@ public final class ReviewPromptController {
     /// cooldown rules currently permit requesting a review.
     public func eligibility() -> ReviewPromptEligibility {
         guard platformSupported else { return .unsupportedPlatform }
-        rehydrateIfStoreWasUnreadable()
-        guard !isStoreUnreadable else { return .storeUnreadable }
+        reconcileStoreState()
+        guard !isStoreUnreadable, !hasPendingReset else { return .storeUnreadable }
         guard !isSuppressedForSession else { return .suppressedForSession }
         return history.evaluate(
             configuration: configuration,
@@ -217,9 +220,15 @@ public final class ReviewPromptController {
     public func reset() {
         pendingPromptID = nil
         isSuppressedForSession = false
-        isStoreUnreadable = false
+        clearPendingCooldowns()
         history = ReviewPromptHistory()
-        _ = store.removeValue(for: storageKey)
+        if store.removeValue(for: storageKey) {
+            hasPendingReset = false
+            isStoreUnreadable = false
+        } else {
+            hasPendingReset = true
+            isStoreUnreadable = true
+        }
     }
 
     // MARK: - Internal Presentation Coordination
@@ -246,6 +255,7 @@ public final class ReviewPromptController {
             pendingPromptID = nil
             return false
         }
+        clearPendingCooldowns()
         pendingPromptID = nil
         history = updated
         return true
@@ -316,42 +326,135 @@ public final class ReviewPromptController {
         }
     }
 
-    private func rehydrateIfStoreWasUnreadable() {
-        guard isStoreUnreadable else { return }
-        hydrateFromStore()
+    private func reconcileStoreState() {
+        if hasPendingReset {
+            flushPendingReset()
+            return
+        }
+        if isStoreUnreadable {
+            hydrateFromStore()
+            return
+        }
+        if hasPendingCooldowns {
+            _ = persistHistory()
+        }
+    }
+
+    private func flushPendingReset() {
+        let targetHistory = ReviewPromptHistory(
+            lastPaywallInteractionAt: pendingPaywallInteractionAt,
+            lastErrorAt: pendingErrorAt
+        )
+        let succeeded =
+            if hasPendingCooldowns {
+                store.setValue(targetHistory, for: storageKey)
+            } else {
+                store.removeValue(for: storageKey)
+            }
+        guard succeeded else {
+            isStoreUnreadable = true
+            return
+        }
+        history = targetHistory
+        hasPendingReset = false
+        clearPendingCooldowns()
+        isStoreUnreadable = false
     }
 
     private func hydrateFromStore() {
+        var resolvedHistory: ReviewPromptHistory
         switch store.lookup(storageKey) {
         case .found(let decoded):
-            history = decoded
-            isStoreUnreadable = false
+            resolvedHistory = decoded
         case .missing:
-            history = ReviewPromptHistory()
-            isStoreUnreadable = false
+            resolvedHistory = ReviewPromptHistory()
         case .undecodable:
             reviewPromptLogger.warning(
                 "Corrupt review prompt history for key '\(storageKey.name)'; resetting to empty."
             )
-            history = ReviewPromptHistory()
-            isStoreUnreadable = false
+            resolvedHistory = ReviewPromptHistory()
         case .unreadable:
             reviewPromptLogger.notice(
                 "Review prompt store unreadable for key '\(storageKey.name)'; failing closed without overwriting."
             )
             isStoreUnreadable = true
+            return
+        }
+
+        let changed = mergePendingCooldowns(into: &resolvedHistory)
+        history = resolvedHistory
+        isStoreUnreadable = false
+        if changed {
+            _ = persistHistory()
+        } else {
+            clearPendingCooldowns()
         }
     }
 
-    private func persistHistory() {
-        if !store.setValue(history, for: storageKey) {
-            if case .unreadable = store.lookup(storageKey) {
-                isStoreUnreadable = true
-                reviewPromptLogger.notice(
-                    "Review prompt history store became unreadable for key '\(storageKey.name)'."
-                )
-            }
+    private func recordCooldown(
+        historyKeyPath: WritableKeyPath<ReviewPromptHistory, Date?>,
+        pendingKeyPath: ReferenceWritableKeyPath<ReviewPromptController, Date?>
+    ) {
+        pendingPromptID = nil
+        reconcileStoreState()
+        let timestamp = now()
+        history[keyPath: historyKeyPath] = Self.latestDate(
+            history[keyPath: historyKeyPath],
+            timestamp
+        )
+        if isStoreUnreadable || hasPendingReset || !persistHistory() {
+            self[keyPath: pendingKeyPath] = Self.latestDate(self[keyPath: pendingKeyPath], timestamp)
         }
+    }
+
+    private func mergePendingCooldowns(into target: inout ReviewPromptHistory) -> Bool {
+        let paywallChanged = Self.mergeTimestamp(
+            pendingPaywallInteractionAt,
+            into: &target.lastPaywallInteractionAt
+        )
+        let errorChanged = Self.mergeTimestamp(pendingErrorAt, into: &target.lastErrorAt)
+        return paywallChanged || errorChanged
+    }
+
+    private static func mergeTimestamp(_ pending: Date?, into current: inout Date?) -> Bool {
+        guard let pending else { return false }
+        let merged = latestDate(current, pending)
+        guard merged != current else { return false }
+        current = merged
+        return true
+    }
+
+    private func clearPendingCooldowns() {
+        pendingPaywallInteractionAt = nil
+        pendingErrorAt = nil
+    }
+
+    private static func latestDate(_ left: Date?, _ right: Date?) -> Date? {
+        switch (left, right) {
+        case (let lhs?, let rhs?):
+            max(lhs, rhs)
+        case (let lhs?, nil):
+            lhs
+        case (nil, let rhs?):
+            rhs
+        case (nil, nil):
+            nil
+        }
+    }
+
+    @discardableResult
+    private func persistHistory() -> Bool {
+        if store.setValue(history, for: storageKey) {
+            clearPendingCooldowns()
+            return true
+        }
+        if case .unreadable = store.lookup(storageKey) {
+            isStoreUnreadable = true
+            reviewPromptLogger.notice(
+                "Review prompt history store became unreadable for key '\(storageKey.name)'."
+            )
+        }
+        return false
     }
 }
 #endif
