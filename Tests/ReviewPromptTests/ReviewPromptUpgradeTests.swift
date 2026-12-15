@@ -17,6 +17,10 @@ import Testing
 #if os(macOS) && canImport(AppKit)
 import AppKit
 #endif
+#if os(macOS) && canImport(AppKit) && canImport(SwiftUI)
+import Observation
+import SwiftUI
+#endif
 
 @Suite("ReviewPromptUpgrade")
 @MainActor
@@ -441,6 +445,102 @@ struct ReviewPromptUpgradeTests {
         #expect(controller.history.promptDates.isEmpty)
     }
     #endif
+
+    #if os(macOS) && canImport(AppKit) && canImport(SwiftUI)
+    @Test("reviewPrompt modifier re-evaluates an updated canPresent closure after presentationDelay")
+    func modifierUsesLatestCanPresentAfterDelay() async throws {
+        _ = NSApplication.shared
+        let sleepGate = ModifierSleepGate()
+        let model = ModifierTestHostModel()
+        let evaluatedSheetStates = Mutex<[Bool]>([])
+        let renderedSheetStates = Mutex<[Bool]>([])
+
+        let controller = ReviewPromptController(
+            store: InMemoryKeyValueStore(),
+            configuration: Self.permissiveConfiguration(presentationDelay: .milliseconds(600)),
+            appVersion: { "1.0" },
+            now: { Self.t0 },
+            isSupported: true,
+            sleep: { _ in
+                try await sleepGate.wait()
+            }
+        )
+        controller.recordLaunch()
+        controller.recordLaunch()
+        controller.recordPositiveEvent(requestReviewIfEligible: true)
+        let originalPromptID = try #require(controller.pendingPromptID)
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 200, height: 100),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        let hostingView = NSHostingView(
+            rootView: ModifierTestParentView(
+                model: model,
+                controller: controller,
+                onChildBody: { isSheetOpen in
+                    renderedSheetStates.withLock { $0.append(isSheetOpen) }
+                },
+                onCanPresent: { isSheetOpen in
+                    evaluatedSheetStates.withLock { $0.append(isSheetOpen) }
+                }
+            )
+        )
+        hostingView.frame = NSRect(x: 0, y: 0, width: 200, height: 100)
+        window.contentView = hostingView
+        defer {
+            window.orderOut(nil)
+            window.contentView = nil
+        }
+
+        let enteredDelay = await Self.pumpHostingView(hostingView) {
+            sleepGate.isEntered
+        }
+        try #require(enteredDelay, "Expected .reviewPrompt task to enter presentationDelay")
+        #expect(controller.pendingPromptID == originalPromptID)
+        #expect(controller.history.promptDates.isEmpty)
+        #expect(evaluatedSheetStates.withLock { $0 } == [false])
+
+        // Flip a value-captured flag during presentationDelay with unchanged promptID and scenePhase.
+        model.isSheetOpen = true
+        let rerendered = await Self.pumpHostingView(hostingView) {
+            renderedSheetStates.withLock { $0.last == true }
+        }
+        try #require(rerendered, "Expected host view to re-render with isSheetOpen == true")
+        hostingView.layoutSubtreeIfNeeded()
+        try? await Task.sleep(for: .milliseconds(10))
+        #expect(controller.pendingPromptID == originalPromptID)
+
+        sleepGate.release()
+        let settled = await Self.pumpHostingView(hostingView) {
+            !controller.hasPendingPrompt
+        }
+        try #require(settled, "Expected pending prompt to settle after presentationDelay")
+
+        #expect(evaluatedSheetStates.withLock { $0 } == [false, true])
+        #expect(controller.hasPendingPrompt == false)
+        #expect(controller.history.promptDates.isEmpty)
+    }
+
+    private static func pumpHostingView(
+        _ hostingView: NSView,
+        maxAttempts: Int = 100,
+        until condition: @MainActor () -> Bool
+    ) async -> Bool {
+        for _ in 0..<maxAttempts {
+            hostingView.layoutSubtreeIfNeeded()
+            if condition() {
+                return true
+            }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        hostingView.layoutSubtreeIfNeeded()
+        return condition()
+    }
+    #endif
 }
 
 /// Wraps an in-memory store, counting writes and optionally refusing them.
@@ -482,3 +582,96 @@ private final class CountingKeyValueStore: KeyValueStore {
         backing.contains(key)
     }
 }
+
+#if os(macOS) && canImport(AppKit) && canImport(SwiftUI)
+@Observable
+@MainActor
+private final class ModifierTestHostModel {
+    var isSheetOpen = false
+}
+
+private struct ModifierTestParentView: View {
+    let model: ModifierTestHostModel
+    let controller: ReviewPromptController
+    let onChildBody: @MainActor (Bool) -> Void
+    let onCanPresent: @MainActor (Bool) -> Void
+
+    var body: some View {
+        ModifierTestChildView(
+            controller: controller,
+            isSheetOpen: model.isSheetOpen,
+            onBody: onChildBody,
+            onCanPresent: onCanPresent
+        )
+        .environment(\.scenePhase, .active)
+    }
+}
+
+private struct ModifierTestChildView: View {
+    let controller: ReviewPromptController
+    let isSheetOpen: Bool
+    let onBody: @MainActor (Bool) -> Void
+    let onCanPresent: @MainActor (Bool) -> Void
+
+    var body: some View {
+        let _ = onBody(isSheetOpen)
+        Text("Content")
+            .reviewPrompt(controller: controller) {
+                onCanPresent(isSheetOpen)
+                return !isSheetOpen
+            }
+    }
+}
+
+private final class ModifierSleepGate: Sendable {
+    private struct State {
+        var continuation: CheckedContinuation<Void, any Error>?
+        var hasEntered = false
+        var released = false
+    }
+
+    private let state = Mutex(State())
+
+    var isEntered: Bool { state.withLock { $0.hasEntered } }
+
+    func wait() async throws {
+        let alreadyReleased = state.withLock { state -> Bool in
+            state.hasEntered = true
+            return state.released
+        }
+        if alreadyReleased { return }
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                let resumeImmediately: Result<Void, any Error>? = state.withLock { state in
+                    if Task.isCancelled {
+                        return .failure(CancellationError())
+                    }
+                    if state.released {
+                        return .success(())
+                    }
+                    state.continuation = continuation
+                    return nil
+                }
+                if let resumeImmediately {
+                    continuation.resume(with: resumeImmediately)
+                }
+            }
+        } onCancel: {
+            let continuation = state.withLock { state -> CheckedContinuation<Void, any Error>? in
+                defer { state.continuation = nil }
+                return state.continuation
+            }
+            continuation?.resume(throwing: CancellationError())
+        }
+    }
+
+    func release() {
+        let continuation = state.withLock { state -> CheckedContinuation<Void, any Error>? in
+            state.released = true
+            defer { state.continuation = nil }
+            return state.continuation
+        }
+        continuation?.resume()
+    }
+}
+#endif
