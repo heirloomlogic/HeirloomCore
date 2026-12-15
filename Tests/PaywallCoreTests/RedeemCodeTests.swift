@@ -172,6 +172,67 @@ struct RedeemCodeTests {
         #expect(controller.isRedeemingCode == false)
     }
 
+    @Test("reset during suspended openRedeemCode does not re-arm isAwaitingExternalRedemption")
+    func resetDuringOpenRedeemCodeDoesNotRearmExternalRedemption() async {
+        let gate = RedemptionAsyncGate()
+        let service = CountingPaywallService(onCustomerInfo: { .free })
+        let controller = PaywallController(
+            service: service,
+            openURL: { _ in
+                await gate.wait()
+                return true
+            }
+        )
+
+        let openTask = Task {
+            await controller.openRedeemCode(appID: "555", code: "GIFT")
+        }
+        await gate.waitUntilParked()
+        #expect(controller.isRedeemingCode == true)
+
+        controller.reset()
+        #expect(controller.isRedeemingCode == false)
+        #expect(controller.isAwaitingExternalRedemption == false)
+
+        await gate.release()
+        let opened = await openTask.value
+        #expect(opened == false)
+        #expect(controller.isAwaitingExternalRedemption == false)
+        #expect(controller.isRedeemingCode == false)
+    }
+
+    @Test("refreshIfAwaitingExternalRedemption sets isRedeemingCode while post-redemption refresh is in flight")
+    func refreshIfAwaitingExternalRedemptionTracksRedeemingState() async {
+        let gate = RedemptionAsyncGate()
+        let service = CountingPaywallService(
+            onCustomerInfo: {
+                await gate.wait()
+                return EntitlementSnapshot(isPro: true)
+            }
+        )
+        let controller = PaywallController(service: service, openURL: { _ in true })
+
+        // No-op when not awaiting external redemption.
+        await controller.refreshIfAwaitingExternalRedemption()
+        #expect(controller.isRedeemingCode == false)
+
+        await controller.openRedeemCode(appID: "555", code: "GIFT")
+        #expect(controller.isAwaitingExternalRedemption == true)
+        #expect(controller.isRedeemingCode == false)
+
+        let refreshTask = Task {
+            await controller.refreshIfAwaitingExternalRedemption()
+        }
+        await gate.waitUntilParked()
+        #expect(controller.isAwaitingExternalRedemption == false)
+        #expect(controller.isRedeemingCode == true)
+
+        await gate.release()
+        await refreshTask.value
+        #expect(controller.isRedeemingCode == false)
+        #expect(controller.isPro == true)
+    }
+
     @Test("isRedeemingCode tracks overlapping tokens and resets cleanly")
     func isRedeemingCodeTokenLifecycle() {
         let service = CountingPaywallService(onCustomerInfo: { .free })

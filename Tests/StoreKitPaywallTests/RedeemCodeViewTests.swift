@@ -59,9 +59,33 @@ struct RedeemCodeViewTests {
             appID: "123",
             code: "PROMO",
             productIDs: ["com.example.pro"],
-            shouldFinishTransaction: { $0 == "com.example.pro" },
-            onCompletion: { _ in }
+            onCompletion: { _ in },
+            shouldFinishTransaction: { $0 == "com.example.pro" }
         )
+
+        // Trailing-closure calls bind onCompletion directly to RedeemCodeOutcome (SE-0286).
+        _ = Text("Settings").redeemCodeSheet(isPresented: binding, controller: controller) { outcome in
+            if case .cancelled = outcome {}
+        }
+        _ = Text("Settings").redeemCodeSheet(
+            isPresented: binding,
+            controller: controller,
+            productIDs: ["com.example.pro"]
+        ) { outcome in
+            if case .redeemed(let id) = outcome { _ = id }
+        }
+        _ = RedeemCodeButton("Redeem Offer", controller: controller) { outcome in
+            if case .cancelled = outcome {}
+        }
+        _ = RedeemCodeButton(titleResource, controller: controller) { outcome in
+            if case .cancelled = outcome {}
+        }
+        _ = RedeemCodeButton(controller: controller) { outcome in
+            if case .cancelled = outcome {}
+        }
+        _ = RedeemCodeButton(controller: controller) {
+            Label("Redeem", systemImage: "giftcard")
+        }
     }
 
     @Test("RedeemCodeButton disables while controller is loading or redeeming a code")
@@ -99,6 +123,64 @@ struct RedeemCodeViewTests {
         #else
         #expect(RedeemCodeSheetRouting.mode(for: nil) == .unsupportedPlatform)
         #expect(RedeemCodeSheetRouting.mode(for: "SAVE50") == .unsupportedPlatform)
+        #endif
+    }
+
+    @Test("nativeSheetBinding isolates native sheet presentation when pre-filled code changes dynamically")
+    func nativeSheetBindingPreservesExternalHandoff() {
+        var isPresented = true
+        let source = Binding(get: { isPresented }, set: { isPresented = $0 })
+
+        let nativeBinding = RedeemCodeSheetCoordinator.nativeSheetBinding(
+            isPresented: source,
+            code: nil
+        )
+        #expect(nativeBinding.wrappedValue == true)
+        nativeBinding.wrappedValue = false
+        #expect(isPresented == false)
+
+        let whitespaceBinding = RedeemCodeSheetCoordinator.nativeSheetBinding(
+            isPresented: source,
+            code: " \n\t "
+        )
+        whitespaceBinding.wrappedValue = true
+        #expect(isPresented == true)
+        #expect(whitespaceBinding.wrappedValue == true)
+
+        // Non-empty pre-filled code keeps native binding false and ignores writes.
+        let prefilledBinding = RedeemCodeSheetCoordinator.nativeSheetBinding(
+            isPresented: source,
+            code: "SAVE50"
+        )
+        #expect(prefilledBinding.wrappedValue == false)
+        prefilledBinding.wrappedValue = false
+        #expect(isPresented == true)
+        prefilledBinding.wrappedValue = true
+        #expect(isPresented == true)
+    }
+
+    @Test("RedeemCodeSheetModifier keeps a single structural branch across nil and non-empty code")
+    func modifierPreservesStructuralIdentityAcrossCodeChanges() {
+        let controller = PaywallController(service: MockPaywallService(), openURL: { _ in })
+        var isPresented = false
+        let binding = Binding(get: { isPresented }, set: { isPresented = $0 })
+
+        let nilCodeView = Text("Settings").redeemCodeSheet(
+            isPresented: binding,
+            controller: controller,
+            code: nil
+        )
+        let prefilledView = Text("Settings").redeemCodeSheet(
+            isPresented: binding,
+            controller: controller,
+            code: "SAVE50"
+        )
+
+        #expect(String(reflecting: type(of: nilCodeView)) == String(reflecting: type(of: prefilledView)))
+        #if os(iOS) || os(macOS) || os(visionOS)
+        let bodyTypeName = String(reflecting: RedeemCodeSheetModifier.Body.self)
+        #expect(!bodyTypeName.hasPrefix("SwiftUICore._ConditionalContent"))
+        #expect(!bodyTypeName.hasPrefix("_ConditionalContent"))
         #endif
     }
 
@@ -259,7 +341,7 @@ struct RedeemCodeViewTests {
             Issue.record("Expected .failed(VerificationFailure), got \(String(describing: unverifiedOutcome))")
         }
 
-        // 4. Presentation state releases previous controller when swapped.
+        // 4. Presentation state releases previous controller when swapped and on deinit.
         let otherController = PaywallController(service: MockPaywallService(), openURL: { _ in })
         presentationState.begin(on: controller)
         #expect(controller.isRedeemingCode == true)
@@ -267,6 +349,16 @@ struct RedeemCodeViewTests {
         #expect(controller.isRedeemingCode == false)
         #expect(otherController.isRedeemingCode == true)
         presentationState.end()
+        #expect(otherController.isRedeemingCode == false)
+
+        do {
+            let scopedState = RedemptionPresentationState()
+            scopedState.begin(on: otherController)
+            #expect(otherController.isRedeemingCode == true)
+        }
+        for _ in 0..<200 where otherController.isRedeemingCode {
+            await Task.yield()
+        }
         #expect(otherController.isRedeemingCode == false)
     }
 
@@ -341,6 +433,42 @@ struct RedeemCodeViewTests {
                 #expect(url == expectedURL)
             } else {
                 Issue.record("Expected .openedExternalURL, got \(String(describing: receivedOutcome))")
+            }
+        }
+
+        // 2b. System URL opener succeeding after reset() does not re-arm external redemption.
+        do {
+            var isPresented = true
+            let binding = Binding(get: { isPresented }, set: { isPresented = $0 })
+            let controller = PaywallController(service: MockPaywallService())
+            var capturedCompletion: (@MainActor (Bool) -> Void)?
+            var receivedOutcome: RedeemCodeOutcome?
+
+            RedeemCodeSheetCoordinator.scheduleExternalURLHandoff(
+                isPresented: binding,
+                controller: controller,
+                appID: "123",
+                code: "PROMO",
+                systemOpenURL: { _, completion in
+                    capturedCompletion = completion
+                },
+                onCompletion: { receivedOutcome = $0 }
+            )
+
+            for _ in 0..<200 where capturedCompletion == nil {
+                await Task.yield()
+            }
+            #expect(controller.isRedeemingCode == true)
+
+            controller.reset()
+            capturedCompletion?(true)
+
+            #expect(controller.isAwaitingExternalRedemption == false)
+            #expect(controller.isRedeemingCode == false)
+            if case .cancelled = receivedOutcome {
+                // Expected.
+            } else {
+                Issue.record("Expected .cancelled after reset, got \(String(describing: receivedOutcome))")
             }
         }
 

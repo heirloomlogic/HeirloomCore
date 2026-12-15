@@ -70,9 +70,15 @@ struct MainActorConsumerTests {
             isPresented: binding,
             controller: paywall,
             productIDs: config.allProductIDs,
-            shouldFinishTransaction: { config.allProductIDs.contains($0) },
-            onCompletion: { _ in }
+            onCompletion: { _ in },
+            shouldFinishTransaction: { config.allProductIDs.contains($0) }
         )
+        _ = Text("Settings").redeemCodeSheet(isPresented: binding, controller: paywall) { outcome in
+            if case .cancelled = outcome { _ = outcome }
+        }
+        _ = RedeemCodeButton("Redeem", controller: paywall) { outcome in
+            if case .cancelled = outcome { _ = outcome }
+        }
         #endif
         #endif
 
