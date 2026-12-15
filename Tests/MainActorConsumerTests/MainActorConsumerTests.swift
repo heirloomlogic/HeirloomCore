@@ -12,6 +12,7 @@ import Foundation
 import KeyValueStorage
 import Killswitch
 import PaywallCore
+import ReviewPrompt
 import Testing
 #if canImport(StoreKit)
 import StoreKitPaywall
@@ -30,6 +31,10 @@ struct MainActorConsumerTests {
         let paywall = PaywallController(service: paywallService, openURL: { _ in })
         await paywall.refresh()
         #expect(paywall.isPro == true)
+        let redeemURL = RedeemCodeURL.url(appID: "1234567890", code: "TEST")
+        #expect(redeemURL.host == "apps.apple.com")
+        await paywall.openRedeemCode(appID: "1234567890")
+        #expect(paywall.isAwaitingExternalRedemption == true)
 
         #if canImport(StoreKit)
         let config = StoreKitPaywallConfiguration.lifetime(
@@ -63,5 +68,20 @@ struct MainActorConsumerTests {
         )
         await flags.refresh()
         #expect(flags.isEnabled(flag) == true)
+
+        let reviewPrompt = ReviewPromptController(
+            store: store,
+            configuration: ReviewPromptConfiguration(
+                minimumLaunchCount: 2,
+                minimumPositiveEvents: 1,
+                minimumTimeSinceFirstLaunch: .zero,
+                presentationDelay: .zero
+            ),
+            appVersion: { "1.0.0" }
+        )
+        reviewPrompt.recordLaunch()
+        reviewPrompt.recordLaunch()
+        let queued = reviewPrompt.recordPositiveEvent(requestReviewIfEligible: true)
+        #expect(queued == ReviewPromptController.isSupported)
     }
 }

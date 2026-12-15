@@ -24,6 +24,7 @@ let package = Package(
         .library(name: "Killswitch", targets: ["Killswitch"]),
         .library(name: "Analytics", targets: ["Analytics"]),
         .library(name: "FeatureFlags", targets: ["FeatureFlags"]),
+        .library(name: "ReviewPrompt", targets: ["ReviewPrompt"]),
     ],
     targets: [
         .target(
@@ -60,6 +61,11 @@ let package = Package(
             dependencies: ["HeirloomSupport", "KeyValueStorage"],
             swiftSettings: librarySwiftSettings
         ),
+        .target(
+            name: "ReviewPrompt",
+            dependencies: ["HeirloomSupport", "KeyValueStorage"],
+            swiftSettings: librarySwiftSettings
+        ),
         .testTarget(
             name: "HeirloomSupportTests",
             dependencies: ["HeirloomSupport"]
@@ -89,6 +95,10 @@ let package = Package(
             dependencies: ["HeirloomSupport", "KeyValueStorage", "FeatureFlags"]
         ),
         .testTarget(
+            name: "ReviewPromptTests",
+            dependencies: ["HeirloomSupport", "KeyValueStorage", "ReviewPrompt"]
+        ),
+        .testTarget(
             name: "MainActorConsumerTests",
             dependencies: [
                 "KeyValueStorage",
@@ -97,6 +107,7 @@ let package = Package(
                 "Killswitch",
                 "Analytics",
                 "FeatureFlags",
+                "ReviewPrompt",
             ],
             swiftSettings: [.defaultIsolation(MainActor.self)]
         ),
