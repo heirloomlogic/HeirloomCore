@@ -14,6 +14,7 @@ HeirloomCore provides focused, hardened building blocks behind standard SwiftUI 
 | `Killswitch` | Remote minimum-version & blocked-range enforcement via `KillswitchService` and `KillswitchController` | Yes | Yes (non-SwiftUI core) |
 | `Analytics` | Serialized FIFO `AnalyticsClient`, screen stack, consent persistence, property diffing, `ConsoleAnalyticsService`, `RecordingAnalyticsService` | Yes | Yes (non-SwiftUI core) |
 | `FeatureFlags` | Deterministic FNV-1a/fmix64 rollout & variant bucketing, governance, `HTTPFeatureFlagsService`, `FlagEvaluator`, `FeatureFlagsController` | Yes | Yes (non-SwiftUI core) |
+| `ReviewPrompt` | `KeyValueStorage`-backed StoreKit `requestReview` throttling, cooldowns, and scene-safe SwiftUI/UIKit/AppKit presentation | Yes | Yes (non-SwiftUI core) |
 
 ## Requirements
 
@@ -44,6 +45,7 @@ And depend only on the products your target uses:
         .product(name: "Killswitch", package: "HeirloomCore"),
         .product(name: "Analytics", package: "HeirloomCore"),
         .product(name: "FeatureFlags", package: "HeirloomCore"),
+        .product(name: "ReviewPrompt", package: "HeirloomCore"),
     ]
 )
 ```
@@ -92,6 +94,16 @@ struct RootView: View {
             .paywallSheet(controller: paywall) { reason in
                 UnlockSheet(reason: reason)
             }
+    }
+}
+
+struct SettingsView: View {
+    let paywall: PaywallController
+
+    var body: some View {
+        Form {
+            RedeemCodeButton(controller: paywall, appID: "1234567890")
+        }
     }
 }
 ```
@@ -147,6 +159,24 @@ ContentView()
     .task { await flags.refresh() }
     .recordsExposure(of: newOnboarding, controller: flags)
 ```
+
+### ReviewPrompt
+
+```swift
+import KeyValueStorage
+import ReviewPrompt
+import SwiftUI
+
+let reviewPrompt = ReviewPromptController(
+    store: UserDefaultsKeyValueStore()
+)
+
+ContentView()
+    .reviewPrompt(controller: reviewPrompt)
+    .onAppear { reviewPrompt.recordLaunch() }
+```
+
+`ReviewPromptController` persists prompt dates, launch counts, positive engagement events, and paywall/error cooldowns under `"heirloom.reviewPrompt.history.v1"`, never prompts on launch #1, and waits for an active foreground scene before invoking StoreKit `requestReview`.
 
 ## Storage & Cache Compatibility
 

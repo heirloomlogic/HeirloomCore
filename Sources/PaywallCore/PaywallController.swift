@@ -55,11 +55,31 @@ public final class PaywallController {
     public var isGateSatisfied: Bool { snapshot.isGateSatisfied }
     /// `true` while a paywall presentation is requested (`requestedReason != nil`).
     public var isPresented: Bool { requestedReason != nil }
+    /// `true` after an external redemption flow (such as the macOS App Store
+    /// redemption URL) has opened and is awaiting a foreground entitlement
+    /// refresh.
+    public private(set) var isAwaitingExternalRedemption = false
+
+    /// `true` on platforms that support either StoreKit's in-app offer-code
+    /// redemption sheet (`iOS`, `iPadOS`, `Mac Catalyst`, `visionOS`) or the
+    /// App Store redemption URL fallback (`macOS`).
+    public static var isRedeemCodeSupported: Bool {
+        #if os(iOS) || os(macOS) || os(visionOS)
+        true
+        #else
+        false
+        #endif
+    }
 
     private let service: any PaywallService
     private let openURL: @MainActor (URL) async -> Void
+    package let hasCustomURLOpener: Bool
+    private let notificationCenter: NotificationCenter
     private let requests = PaywallRequestGeneration()
     private let tasks = PaywallTaskRegistry()
+    #if os(macOS) && canImport(AppKit)
+    private var foregroundActivationObserver: ForegroundActivationObserver?
+    #endif
 
     /// Creates a paywall controller backed by `service`.
     ///
@@ -67,14 +87,30 @@ public final class PaywallController {
     ///   - service: Live or resilient paywall service.
     ///   - initialSnapshot: Initial entitlement state before hydration or live reads complete.
     ///   - openURL: Custom URL opener for subscription management; defaults to system URL opening.
-    public init(
+    public convenience init(
         service: any PaywallService,
         initialSnapshot: EntitlementSnapshot = .free,
         openURL: (@MainActor (URL) async -> Void)? = nil
     ) {
+        self.init(
+            service: service,
+            initialSnapshot: initialSnapshot,
+            openURL: openURL,
+            notificationCenter: .default
+        )
+    }
+
+    internal init(
+        service: any PaywallService,
+        initialSnapshot: EntitlementSnapshot = .free,
+        openURL: (@MainActor (URL) async -> Void)? = nil,
+        notificationCenter: NotificationCenter
+    ) {
         self.service = service
         self.snapshot = initialSnapshot
+        self.hasCustomURLOpener = openURL != nil
         self.openURL = openURL ?? Self.defaultOpenURL
+        self.notificationCenter = notificationCenter
     }
 
     /// Creates a paywall controller hydrated synchronously from a
@@ -186,6 +222,90 @@ public final class PaywallController {
         await openURL(URL(static: "itms-apps://apps.apple.com/account/subscriptions"))
     }
 
+    /// Opens the App Store offer-code redemption page using ``RedeemCodeURL``
+    /// and arms automatic foreground entitlement refresh on macOS.
+    ///
+    /// Prefer `RedeemCodeButton` or `.redeemCodeSheet(...)` from
+    /// `StoreKitPaywall` in SwiftUI UIs so iOS, iPadOS, and visionOS present the
+    /// native in-app StoreKit sheet instead of leaving the app.
+    ///
+    /// - Parameters:
+    ///   - appID: Optional numeric App Store Connect Apple ID.
+    ///   - code: Optional offer code to pre-fill.
+    public func openRedeemCode(appID: String? = nil, code: String? = nil) async {
+        guard !Task.isCancelled else { return }
+        let url = RedeemCodeURL.url(appID: appID, code: code)
+        if hasCustomURLOpener {
+            beginExternalRedemption()
+            await openURL(url)
+            return
+        }
+        guard Self.isRedeemCodeSupported else {
+            paywallControllerLogger.notice("Offer code redemption is unavailable on this platform.")
+            return
+        }
+        if await Self.defaultOpenURLReturningBool(url), !Task.isCancelled {
+            beginExternalRedemption()
+        }
+    }
+
+    /// Marks the controller as waiting for an external redemption flow (such as
+    /// the macOS App Store redemption link) and observes foreground activation on
+    /// macOS so entitlements refresh automatically when the user returns.
+    public func beginExternalRedemption() {
+        isAwaitingExternalRedemption = true
+        #if os(macOS) && canImport(AppKit)
+        if foregroundActivationObserver == nil {
+            foregroundActivationObserver = ForegroundActivationObserver(
+                center: notificationCenter,
+                controller: self
+            )
+        }
+        #endif
+    }
+
+    /// Refreshes entitlements once if an external redemption flow is pending,
+    /// clearing the pending state and any foreground activation observer.
+    public func refreshIfAwaitingExternalRedemption() async {
+        guard isAwaitingExternalRedemption else { return }
+        clearExternalRedemptionState()
+        await refresh()
+    }
+
+    package func scheduleRedemptionRefresh(
+        onFinished: (@MainActor () -> Void)? = nil
+    ) {
+        scheduleRedemptionRefresh(beforeRefresh: {}, onFinished: onFinished)
+    }
+
+    package func scheduleRedemptionRefresh(
+        beforeRefresh: @escaping @Sendable () async -> Void,
+        onFinished: (@MainActor () -> Void)? = nil
+    ) {
+        let task = Task { @MainActor [weak self] in
+            await beforeRefresh()
+            guard let self, !Task.isCancelled else { return }
+            await self.refresh()
+            guard !Task.isCancelled else { return }
+            onFinished?()
+        }
+        tasks.setRedemptionRefreshTask(task)
+    }
+
+    package func performOfferCodeRedemption(
+        _ present: @MainActor () async throws -> Void
+    ) async throws {
+        do {
+            try await present()
+        } catch {
+            if !Task.isCancelled && !(error is CancellationError) {
+                await refresh()
+            }
+            throw error
+        }
+        await refresh()
+    }
+
     /// Cancels in-flight tasks, clears the service's persisted cache, and resets
     /// controller state back to ``EntitlementSnapshot/free``.
     public func reset() {
@@ -195,6 +315,7 @@ public final class PaywallController {
         isLoading = false
         error = nil
         requestedReason = nil
+        clearExternalRedemptionState()
         _ = service.clearCache()
     }
 
@@ -268,23 +389,77 @@ public final class PaywallController {
         error = nil
     }
 
+    private func clearExternalRedemptionState() {
+        isAwaitingExternalRedemption = false
+        disarmForegroundActivationObserver()
+    }
+
+    private func disarmForegroundActivationObserver() {
+        #if os(macOS) && canImport(AppKit)
+        foregroundActivationObserver = nil
+        #endif
+    }
+
+    fileprivate func handleForegroundActivationNotification() {
+        guard isAwaitingExternalRedemption else { return }
+        scheduleRedemptionRefresh()
+        clearExternalRedemptionState()
+    }
+
     private static func defaultOpenURL(_ url: URL) async {
+        _ = await defaultOpenURLReturningBool(url)
+    }
+
+    private static func defaultOpenURLReturningBool(_ url: URL) async -> Bool {
         #if os(watchOS)
         paywallControllerLogger.notice("System URL opening for subscriptions is unavailable on watchOS.")
+        return false
         #elseif canImport(UIKit)
         let selector = NSSelectorFromString("sharedApplication")
         guard
             UIApplication.responds(to: selector),
             let application = UIApplication.perform(selector)?.takeUnretainedValue() as? UIApplication
-        else { return }
-        _ = await application.open(url)
+        else { return false }
+        return await application.open(url)
         #elseif canImport(AppKit)
-        _ = NSWorkspace.shared.open(url)
+        return NSWorkspace.shared.open(url)
         #else
         _ = url
+        return false
         #endif
     }
 }
+
+#if os(macOS) && canImport(AppKit)
+private final class ForegroundActivationObserver: NSObject {
+    private let center: NotificationCenter
+    private weak var controller: PaywallController?
+
+    init(center: NotificationCenter, controller: PaywallController) {
+        self.center = center
+        self.controller = controller
+        super.init()
+        center.addObserver(
+            self,
+            selector: #selector(applicationDidBecomeActive(_:)),
+            name: NSApplication.didBecomeActiveNotification,
+            object: nil
+        )
+    }
+
+    deinit {
+        center.removeObserver(self)
+    }
+
+    @objc private func applicationDidBecomeActive(_ notification: Notification) {
+        _ = notification
+        let target = controller
+        Task { @MainActor [weak target] in
+            target?.handleForegroundActivationNotification()
+        }
+    }
+}
+#endif
 
 private final class PaywallTaskRegistry: Sendable {
     private struct State {
@@ -292,6 +467,7 @@ private final class PaywallTaskRegistry: Sendable {
         var refreshTask: (generation: UUID, task: Task<EntitlementSnapshot, any Error>)?
         var restoreTasks: [UUID: Task<EntitlementSnapshot, any Error>] = [:]
         var dismissRefreshTask: Task<Void, Never>?
+        var redemptionRefreshTask: Task<Void, Never>?
     }
 
     private let state = Mutex(State())
@@ -360,11 +536,21 @@ private final class PaywallTaskRegistry: Sendable {
         previous?.cancel()
     }
 
+    func setRedemptionRefreshTask(_ task: Task<Void, Never>) {
+        let previous = state.withLock { state -> Task<Void, Never>? in
+            let prev = state.redemptionRefreshTask
+            state.redemptionRefreshTask = task
+            return prev
+        }
+        previous?.cancel()
+    }
+
     private typealias CancelledTasks = (
         stream: Task<Void, Never>?,
         refresh: Task<EntitlementSnapshot, any Error>?,
         restores: [Task<EntitlementSnapshot, any Error>],
-        dismissRefresh: Task<Void, Never>?
+        dismissRefresh: Task<Void, Never>?,
+        redemptionRefresh: Task<Void, Never>?
     )
 
     func cancelAll() {
@@ -377,7 +563,9 @@ private final class PaywallTaskRegistry: Sendable {
             state.restoreTasks.removeAll()
             let dismissRefresh = state.dismissRefreshTask
             state.dismissRefreshTask = nil
-            return (stream, refresh, restores, dismissRefresh)
+            let redemptionRefresh = state.redemptionRefreshTask
+            state.redemptionRefreshTask = nil
+            return (stream, refresh, restores, dismissRefresh, redemptionRefresh)
         }
         tasksToCancel.stream?.cancel()
         tasksToCancel.refresh?.cancel()
@@ -385,6 +573,7 @@ private final class PaywallTaskRegistry: Sendable {
             task.cancel()
         }
         tasksToCancel.dismissRefresh?.cancel()
+        tasksToCancel.redemptionRefresh?.cancel()
     }
 }
 
