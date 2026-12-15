@@ -36,8 +36,8 @@ public struct RedeemCodeButton<Label: View>: View {
     private let appID: String?
     private let code: String?
     private let productIDs: Set<String>?
-    private let shouldFinishTransaction: (@MainActor (String) -> Bool)?
     private let onCompletion: (@MainActor (RedeemCodeOutcome) -> Void)?
+    private let shouldFinishTransaction: (@MainActor (String) -> Bool)?
     private let label: Label
 
     @SwiftUI.State private var internalIsPresented = false
@@ -54,9 +54,9 @@ public struct RedeemCodeButton<Label: View>: View {
     ///     handoff. Omit or pass `nil` for the native in-app sheet.
     ///   - productIDs: Optional allowlist of product identifiers whose verified
     ///     OS 27+ transactions may be finished automatically.
+    ///   - onCompletion: Optional callback invoked with a ``RedeemCodeOutcome``.
     ///   - shouldFinishTransaction: Optional predicate overriding `productIDs`
     ///     and configured service lookup for OS 27+ transaction finishing.
-    ///   - onCompletion: Optional callback invoked with a ``RedeemCodeOutcome``.
     ///   - label: View builder describing the button label.
     public init(
         controller: PaywallController,
@@ -64,8 +64,8 @@ public struct RedeemCodeButton<Label: View>: View {
         appID: String? = nil,
         code: String? = nil,
         productIDs: Set<String>? = nil,
-        shouldFinishTransaction: (@MainActor (String) -> Bool)? = nil,
         onCompletion: (@MainActor (RedeemCodeOutcome) -> Void)? = nil,
+        shouldFinishTransaction: (@MainActor (String) -> Bool)? = nil,
         @ViewBuilder label: () -> Label
     ) {
         self.controller = controller
@@ -73,13 +73,15 @@ public struct RedeemCodeButton<Label: View>: View {
         self.appID = appID
         self.code = code
         self.productIDs = productIDs
-        self.shouldFinishTransaction = shouldFinishTransaction
         self.onCompletion = onCompletion
+        self.shouldFinishTransaction = shouldFinishTransaction
         self.label = label()
     }
 
     /// Button body presenting the redemption modifier, or `EmptyView` on
-    /// unsupported platforms.
+    /// unsupported platforms (forwarding any external `isPresented` binding to
+    /// `.redeemCodeSheet` so programmatic triggers still reset and report
+    /// ``PaywallCore/RedeemCodeError/unsupportedPlatform``).
     public var body: some View {
         if Self.isSupported {
             let presentationBinding = externalIsPresented ?? $internalIsPresented
@@ -95,9 +97,20 @@ public struct RedeemCodeButton<Label: View>: View {
                 appID: appID,
                 code: code,
                 productIDs: productIDs,
-                shouldFinishTransaction: shouldFinishTransaction,
-                onCompletion: onCompletion
+                onCompletion: onCompletion,
+                shouldFinishTransaction: shouldFinishTransaction
             )
+        } else if let externalIsPresented {
+            EmptyView()
+                .redeemCodeSheet(
+                    isPresented: externalIsPresented,
+                    controller: controller,
+                    appID: appID,
+                    code: code,
+                    productIDs: productIDs,
+                    onCompletion: onCompletion,
+                    shouldFinishTransaction: shouldFinishTransaction
+                )
         }
     }
 }
@@ -116,9 +129,9 @@ extension RedeemCodeButton where Label == Text {
     ///     handoff. Omit or pass `nil` for the native in-app sheet.
     ///   - productIDs: Optional allowlist of product identifiers whose verified
     ///     OS 27+ transactions may be finished automatically.
+    ///   - onCompletion: Optional callback invoked with a ``RedeemCodeOutcome``.
     ///   - shouldFinishTransaction: Optional predicate overriding `productIDs`
     ///     and configured service lookup for OS 27+ transaction finishing.
-    ///   - onCompletion: Optional callback invoked with a ``RedeemCodeOutcome``.
     public init(
         _ titleKey: LocalizedStringKey = "Redeem Code",
         controller: PaywallController,
@@ -126,8 +139,8 @@ extension RedeemCodeButton where Label == Text {
         appID: String? = nil,
         code: String? = nil,
         productIDs: Set<String>? = nil,
-        shouldFinishTransaction: (@MainActor (String) -> Bool)? = nil,
-        onCompletion: (@MainActor (RedeemCodeOutcome) -> Void)? = nil
+        onCompletion: (@MainActor (RedeemCodeOutcome) -> Void)? = nil,
+        shouldFinishTransaction: (@MainActor (String) -> Bool)? = nil
     ) {
         self.init(
             controller: controller,
@@ -135,8 +148,8 @@ extension RedeemCodeButton where Label == Text {
             appID: appID,
             code: code,
             productIDs: productIDs,
-            shouldFinishTransaction: shouldFinishTransaction,
-            onCompletion: onCompletion
+            onCompletion: onCompletion,
+            shouldFinishTransaction: shouldFinishTransaction
         ) {
             Text(titleKey)
         }
@@ -155,9 +168,9 @@ extension RedeemCodeButton where Label == Text {
     ///     handoff. Omit or pass `nil` for the native in-app sheet.
     ///   - productIDs: Optional allowlist of product identifiers whose verified
     ///     OS 27+ transactions may be finished automatically.
+    ///   - onCompletion: Optional callback invoked with a ``RedeemCodeOutcome``.
     ///   - shouldFinishTransaction: Optional predicate overriding `productIDs`
     ///     and configured service lookup for OS 27+ transaction finishing.
-    ///   - onCompletion: Optional callback invoked with a ``RedeemCodeOutcome``.
     @_disfavoredOverload
     public init(
         _ titleResource: LocalizedStringResource,
@@ -166,8 +179,8 @@ extension RedeemCodeButton where Label == Text {
         appID: String? = nil,
         code: String? = nil,
         productIDs: Set<String>? = nil,
-        shouldFinishTransaction: (@MainActor (String) -> Bool)? = nil,
-        onCompletion: (@MainActor (RedeemCodeOutcome) -> Void)? = nil
+        onCompletion: (@MainActor (RedeemCodeOutcome) -> Void)? = nil,
+        shouldFinishTransaction: (@MainActor (String) -> Bool)? = nil
     ) {
         self.init(
             controller: controller,
@@ -175,8 +188,8 @@ extension RedeemCodeButton where Label == Text {
             appID: appID,
             code: code,
             productIDs: productIDs,
-            shouldFinishTransaction: shouldFinishTransaction,
-            onCompletion: onCompletion
+            onCompletion: onCompletion,
+            shouldFinishTransaction: shouldFinishTransaction
         ) {
             Text(titleResource)
         }

@@ -10,6 +10,7 @@ import Foundation
 public import PaywallCore
 import StoreKit
 public import SwiftUI
+import Synchronization
 
 extension View {
     /// Presents a cross-platform offer-code redemption flow while `isPresented`
@@ -49,9 +50,9 @@ extension View {
     ///     handoff. Omit or pass `nil` to present the native in-app sheet.
     ///   - productIDs: Optional allowlist of product identifiers whose verified
     ///     OS 27+ transactions may be finished automatically.
+    ///   - onCompletion: Optional callback invoked with a ``RedeemCodeOutcome``.
     ///   - shouldFinishTransaction: Optional predicate overriding `productIDs`
     ///     and configured service lookup for OS 27+ transaction finishing.
-    ///   - onCompletion: Optional callback invoked with a ``RedeemCodeOutcome``.
     /// - Returns: A view configured with offer-code redemption support.
     public func redeemCodeSheet(
         isPresented: Binding<Bool>,
@@ -59,8 +60,8 @@ extension View {
         appID: String? = nil,
         code: String? = nil,
         productIDs: Set<String>? = nil,
-        shouldFinishTransaction: (@MainActor (String) -> Bool)? = nil,
-        onCompletion: (@MainActor (RedeemCodeOutcome) -> Void)? = nil
+        onCompletion: (@MainActor (RedeemCodeOutcome) -> Void)? = nil,
+        shouldFinishTransaction: (@MainActor (String) -> Bool)? = nil
     ) -> some View {
         modifier(
             RedeemCodeSheetModifier(
@@ -69,8 +70,8 @@ extension View {
                 appID: appID,
                 code: code,
                 productIDs: productIDs,
-                shouldFinishTransaction: shouldFinishTransaction,
-                onCompletion: onCompletion
+                onCompletion: onCompletion,
+                shouldFinishTransaction: shouldFinishTransaction
             )
         )
     }
@@ -94,31 +95,72 @@ enum RedeemCodeSheetRouting: Equatable {
     }
 }
 
-@MainActor
-final class RedemptionPresentationState {
-    private var activeToken: RedemptionToken?
-    private weak var owner: PaywallController?
-
-    func begin(on controller: PaywallController) {
-        if owner !== controller {
-            end()
-        }
-        guard activeToken == nil else { return }
-        owner = controller
-        activeToken = controller.beginRedeemingCode()
+final class RedemptionPresentationState: Sendable {
+    private struct Storage: Sendable {
+        var activeToken: RedemptionToken?
+        weak var owner: PaywallController?
     }
 
+    private let storage = Mutex(Storage())
+
+    @MainActor
+    func begin(on controller: PaywallController) {
+        let existingOwner = storage.withLock { $0.owner }
+        if existingOwner !== controller {
+            end()
+        }
+        let hasActiveToken = storage.withLock { $0.activeToken != nil }
+        guard !hasActiveToken else { return }
+        let token = controller.beginRedeemingCode()
+        storage.withLock { state in
+            state.owner = controller
+            state.activeToken = token
+        }
+    }
+
+    @MainActor
     func end() {
-        guard let token = activeToken else { return }
-        activeToken = nil
-        let previousOwner = owner
-        owner = nil
-        previousOwner?.endRedeemingCode(token)
+        let (token, previousOwner) = takeActiveToken()
+        if let token, let previousOwner {
+            previousOwner.endRedeemingCode(token)
+        }
+    }
+
+    deinit {
+        let (token, previousOwner) = takeActiveToken()
+        if let token, let previousOwner {
+            Task { @MainActor in
+                previousOwner.endRedeemingCode(token)
+            }
+        }
+    }
+
+    private func takeActiveToken() -> (RedemptionToken?, PaywallController?) {
+        storage.withLock { state in
+            let snapshot = (state.activeToken, state.owner)
+            state.activeToken = nil
+            state.owner = nil
+            return snapshot
+        }
     }
 }
 
 @MainActor
 enum RedeemCodeSheetCoordinator {
+    static func nativeSheetBinding(
+        isPresented: Binding<Bool>,
+        code: String?
+    ) -> Binding<Bool> {
+        let hasPrefilledCode = RedeemCodeURL.normalizedComponent(code) != nil
+        return Binding(
+            get: { isPresented.wrappedValue && !hasPrefilledCode },
+            set: { newValue in
+                guard !hasPrefilledCode else { return }
+                isPresented.wrappedValue = newValue
+            }
+        )
+    }
+
     static func handleLegacyCompletion(
         _ result: Result<Void, any Error>,
         controller: PaywallController,
@@ -239,12 +281,14 @@ enum RedeemCodeSheetCoordinator {
             } else {
                 let token = controller.beginRedeemingCode()
                 systemOpenURL(url) { accepted in
-                    controller.endRedeemingCode(token)
-                    if accepted {
+                    let stillActive = controller.endRedeemingCode(token)
+                    if accepted, stillActive {
                         controller.beginExternalRedemption()
                         onCompletion?(.openedExternalURL(url))
-                    } else {
+                    } else if !accepted {
                         onCompletion?(.failed(RedeemCodeError.unableToOpenRedemptionURL(url)))
+                    } else {
+                        onCompletion?(.cancelled)
                     }
                 }
             }
@@ -268,14 +312,14 @@ private struct PresentationTaskKey: Equatable {
     let controllerID: ObjectIdentifier
 }
 
-private struct RedeemCodeSheetModifier: ViewModifier {
+struct RedeemCodeSheetModifier: ViewModifier {
     @Binding var isPresented: Bool
     let controller: PaywallController
     let appID: String?
     let code: String?
     let productIDs: Set<String>?
-    let shouldFinishTransaction: (@MainActor (String) -> Bool)?
     let onCompletion: (@MainActor (RedeemCodeOutcome) -> Void)?
+    let shouldFinishTransaction: (@MainActor (String) -> Bool)?
 
     #if os(iOS) || os(macOS) || os(visionOS)
     @SwiftUI.State private var presentationState: RedemptionPresentationState?
@@ -286,13 +330,56 @@ private struct RedeemCodeSheetModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         #if os(iOS) || os(macOS) || os(visionOS)
-        switch RedeemCodeSheetRouting.mode(for: code) {
-        case .nativeSheet:
-            nativeOfferCodeRedemption(for: content)
-        case .externalURLHandoff:
-            externalURLHandoff(for: content)
-        case .unsupportedPlatform:
-            unsupportedPlatform(for: content)
+        let hasPrefilledCode = RedeemCodeURL.normalizedComponent(code) != nil
+        let isNativePresented = isPresented && !hasPrefilledCode
+        nativeOfferCodeSheet(
+            for: content,
+            binding: RedeemCodeSheetCoordinator.nativeSheetBinding(
+                isPresented: $isPresented,
+                code: code
+            )
+        )
+        .task(
+            id: PresentationTaskKey(
+                isPresented: isNativePresented,
+                controllerID: ObjectIdentifier(controller)
+            )
+        ) {
+            guard !Task.isCancelled else { return }
+            if isNativePresented {
+                let state = presentationState ?? RedemptionPresentationState()
+                if presentationState == nil {
+                    presentationState = state
+                }
+                state.begin(on: controller)
+            } else {
+                presentationState?.end()
+            }
+        }
+        .onChange(of: isPresented, initial: true) { _, newValue in
+            guard newValue, RedeemCodeURL.normalizedComponent(code) != nil else { return }
+            let openURLAction = openURL
+            RedeemCodeSheetCoordinator.scheduleExternalURLHandoff(
+                isPresented: $isPresented,
+                controller: controller,
+                appID: appID,
+                code: code,
+                systemOpenURL: { url, completion in
+                    openURLAction(url) { accepted in
+                        completion(accepted)
+                    }
+                },
+                onCompletion: onCompletion
+            )
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            guard newPhase == .active, controller.isAwaitingExternalRedemption else { return }
+            Task { @MainActor in
+                await controller.refreshIfAwaitingExternalRedemption()
+            }
+        }
+        .onDisappear {
+            presentationState?.end()
         }
         #else
         unsupportedPlatform(for: content)
@@ -310,29 +397,10 @@ private struct RedeemCodeSheetModifier: ViewModifier {
     }
 
     @ViewBuilder
-    private func nativeOfferCodeRedemption(for content: Content) -> some View {
-        nativeOfferCodeSheet(for: content)
-            .task(id: PresentationTaskKey(isPresented: isPresented, controllerID: ObjectIdentifier(controller))) {
-                if isPresented {
-                    let state = presentationState ?? RedemptionPresentationState()
-                    if presentationState == nil {
-                        presentationState = state
-                    }
-                    state.begin(on: controller)
-                } else {
-                    presentationState?.end()
-                }
-            }
-            .onDisappear {
-                presentationState?.end()
-            }
-    }
-
-    @ViewBuilder
-    private func nativeOfferCodeSheet(for content: Content) -> some View {
+    private func nativeOfferCodeSheet(for content: Content, binding: Binding<Bool>) -> some View {
         #if compiler(>=6.4)
         if #available(iOS 27.0, macOS 27.0, macCatalyst 27.0, visionOS 27.0, *) {
-            content.offerCodeRedemption(options: [], isPresented: $isPresented) { result in
+            content.offerCodeRedemption(options: [], isPresented: binding) { result in
                 switch result {
                 case .success(.verified(let transaction)):
                     RedeemCodeSheetCoordinator.handleVerifiedTransaction(
@@ -360,16 +428,16 @@ private struct RedeemCodeSheetModifier: ViewModifier {
                 }
             }
         } else {
-            legacyOfferCodeRedemption(for: content)
+            legacyOfferCodeRedemption(for: content, binding: binding)
         }
         #else
-        legacyOfferCodeRedemption(for: content)
+        legacyOfferCodeRedemption(for: content, binding: binding)
         #endif
     }
 
     @ViewBuilder
-    private func legacyOfferCodeRedemption(for content: Content) -> some View {
-        content.offerCodeRedemption(isPresented: $isPresented) { result in
+    private func legacyOfferCodeRedemption(for content: Content, binding: Binding<Bool>) -> some View {
+        content.offerCodeRedemption(isPresented: binding) { result in
             RedeemCodeSheetCoordinator.handleLegacyCompletion(
                 result,
                 controller: controller,
@@ -377,33 +445,6 @@ private struct RedeemCodeSheetModifier: ViewModifier {
                 onCompletion: onCompletion
             )
         }
-    }
-
-    @ViewBuilder
-    private func externalURLHandoff(for content: Content) -> some View {
-        content
-            .onChange(of: isPresented, initial: true) { _, newValue in
-                guard newValue else { return }
-                let openURLAction = openURL
-                RedeemCodeSheetCoordinator.scheduleExternalURLHandoff(
-                    isPresented: $isPresented,
-                    controller: controller,
-                    appID: appID,
-                    code: code,
-                    systemOpenURL: { url, completion in
-                        openURLAction(url) { accepted in
-                            completion(accepted)
-                        }
-                    },
-                    onCompletion: onCompletion
-                )
-            }
-            .onChange(of: scenePhase) { _, newPhase in
-                guard newPhase == .active, controller.isAwaitingExternalRedemption else { return }
-                Task { @MainActor in
-                    await controller.refreshIfAwaitingExternalRedemption()
-                }
-            }
     }
     #endif
 

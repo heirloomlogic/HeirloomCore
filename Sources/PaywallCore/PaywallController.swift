@@ -304,7 +304,7 @@ public final class PaywallController {
         let token = beginRedeemingCode()
         defer { endRedeemingCode(token) }
         let opened = await openURL(url)
-        guard opened, !Task.isCancelled else { return false }
+        guard opened, !Task.isCancelled, activeRedemptionTokens.contains(token) else { return false }
         beginExternalRedemption()
         return true
     }
@@ -325,10 +325,13 @@ public final class PaywallController {
     }
 
     /// Refreshes entitlements once if an external redemption flow is pending,
-    /// clearing the pending state and any foreground activation observer.
+    /// clearing the pending state and any foreground activation observer while
+    /// keeping ``isRedeemingCode`` `true` until the refresh completes.
     public func refreshIfAwaitingExternalRedemption() async {
         guard isAwaitingExternalRedemption else { return }
         clearExternalRedemptionState()
+        let token = beginRedeemingCode()
+        defer { endRedeemingCode(token) }
         await refresh()
     }
 
@@ -340,9 +343,11 @@ public final class PaywallController {
         return token
     }
 
-    package func endRedeemingCode(_ token: RedemptionToken) {
-        activeRedemptionTokens.remove(token)
+    @discardableResult
+    package func endRedeemingCode(_ token: RedemptionToken) -> Bool {
+        let removed = activeRedemptionTokens.remove(token) != nil
         isRedeemingCode = !activeRedemptionTokens.isEmpty
+        return removed
     }
 
     package func scheduleRedemptionRefresh(
