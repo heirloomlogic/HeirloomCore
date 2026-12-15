@@ -15,7 +15,11 @@ import PaywallCore
 import ReviewPrompt
 import Testing
 #if canImport(StoreKit)
+import StoreKit
 import StoreKitPaywall
+#endif
+#if canImport(SwiftUI)
+import SwiftUI
 #endif
 
 @Suite("MainActorConsumer")
@@ -33,15 +37,43 @@ struct MainActorConsumerTests {
         #expect(paywall.isPro == true)
         let redeemURL = RedeemCodeURL.url(appID: "1234567890", code: "TEST")
         #expect(redeemURL.host == "apps.apple.com")
-        await paywall.openRedeemCode(appID: "1234567890")
+        let opened = await paywall.openRedeemCode(appID: "1234567890")
+        #expect(opened == true)
         #expect(paywall.isAwaitingExternalRedemption == true)
+        #expect(paywall.isRedeemingCode == false)
+
+        let decliningPaywall = PaywallController(service: paywallService, openURL: { _ in false })
+        let declined = await decliningPaywall.openRedeemCode(appID: "1234567890")
+        #expect(declined == false)
+        #expect(decliningPaywall.isAwaitingExternalRedemption == false)
 
         #if canImport(StoreKit)
+        #expect(RedeemCodeCancellation.isCancellation(StoreKitError.userCancelled) == true)
         let config = StoreKitPaywallConfiguration.lifetime(
             productID: "com.example.lifetime",
             trial: .days(14, anchor: .appTransaction(fallbackStore: store))
         )
         #expect(config.allProductIDs == ["com.example.lifetime"])
+        #if canImport(SwiftUI)
+        var presented = false
+        let binding = Binding(get: { presented }, set: { presented = $0 })
+        _ = RedeemCodeButton(
+            LocalizedStringResource("Redeem Offer"),
+            controller: paywall,
+            isPresented: binding,
+            productIDs: config.allProductIDs,
+            onCompletion: { outcome in
+                if case .cancelled = outcome { _ = outcome }
+            }
+        )
+        _ = Text("Settings").redeemCodeSheet(
+            isPresented: binding,
+            controller: paywall,
+            productIDs: config.allProductIDs,
+            shouldFinishTransaction: { config.allProductIDs.contains($0) },
+            onCompletion: { _ in }
+        )
+        #endif
         #endif
 
         let killswitch = KillswitchController(

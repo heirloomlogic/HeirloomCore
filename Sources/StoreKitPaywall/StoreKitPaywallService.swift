@@ -20,9 +20,13 @@ import os
 /// app-level free trials (anchored to Apple-signed `AppTransaction.shared` or
 /// a `SecureKeyValueStore`), native StoreKit introductory subscription trials,
 /// and version-based grandfathering.
-public actor StoreKitPaywallService: PaywallService {
+public actor StoreKitPaywallService: PaywallService, RedeemableProductIDProvider {
     /// Active StoreKit paywall configuration.
     public nonisolated let configuration: StoreKitPaywallConfiguration
+
+    package nonisolated var configuredProductIDs: Set<String>? {
+        configuration.allProductIDs
+    }
 
     private let backend: any StoreKitBackend
     private let mockConfiguration: StoreKitMockBehavior?

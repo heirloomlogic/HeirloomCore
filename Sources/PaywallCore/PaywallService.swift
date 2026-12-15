@@ -31,6 +31,10 @@ extension PaywallService {
     public func clearCache() -> Bool { true }
 }
 
+package protocol RedeemableProductIDProvider: Sendable {
+    var configuredProductIDs: Set<String>? { get }
+}
+
 /// Test/preview service that returns configurable entitlement snapshots.
 public struct MockPaywallService: PaywallService, Equatable, Hashable {
     private let snapshot: EntitlementSnapshot

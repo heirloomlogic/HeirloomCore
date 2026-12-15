@@ -2,11 +2,42 @@
 //  RedeemCodeURL.swift
 //  PaywallCore
 //
-//  Cross-platform Apple offer-code redemption URL builder and errors.
+//  Cross-platform Apple offer-code redemption outcomes, errors, and URL builder.
 //
 
 public import Foundation
 internal import HeirloomSupport
+
+/// Structured result of an offer-code redemption flow.
+///
+/// Completion timing differs by presentation path:
+/// - **Native in-app sheet** (iOS, iPadOS, Mac Catalyst, macOS 15+, visionOS when
+///   no pre-filled `code` is supplied): `.redeemed(productID:)` and `.failed(_:)`
+///   are delivered after the post-redemption entitlement refresh completes (or
+///   finishes cancelling). `.cancelled` is delivered immediately without
+///   triggering an entitlement refresh.
+/// - **External URL handoff** (pre-filled `code` or explicit URL fallback):
+///   `.openedExternalURL(_:)` and `.failed(_:)` are delivered as soon as the URL
+///   opener reports whether the handoff succeeded. When `.openedExternalURL(_:)`
+///   is reported, ``PaywallController/isAwaitingExternalRedemption`` is armed so
+///   entitlements refresh automatically when the app returns to the foreground.
+public enum RedeemCodeOutcome: Sendable {
+    /// The native in-app offer-code sheet completed and entitlement refresh has
+    /// settled. `productID` is populated on OS 27+ when StoreKit returns a
+    /// verified transaction, and `nil` on earlier OS versions.
+    case redeemed(productID: String?)
+    /// The App Store offer-code redemption URL was handed off externally.
+    /// Entitlement refresh is armed via
+    /// ``PaywallController/isAwaitingExternalRedemption`` and runs when the app
+    /// returns to the foreground.
+    case openedExternalURL(URL)
+    /// The user dismissed or cancelled the redemption flow without completing it.
+    /// No entitlement refresh was triggered.
+    case cancelled
+    /// The redemption flow, transaction verification, or external URL handoff
+    /// failed with an error.
+    case failed(any Error)
+}
 
 /// Errors raised when presenting or launching an offer-code redemption flow.
 public enum RedeemCodeError: Error, LocalizedError, Sendable, Equatable {
@@ -27,8 +58,8 @@ public enum RedeemCodeError: Error, LocalizedError, Sendable, Equatable {
     }
 }
 
-/// Builds App Store offer-code redemption URLs for platforms without an in-app
-/// StoreKit redemption sheet (such as macOS).
+/// Builds App Store offer-code redemption URLs for pre-filled offer codes and
+/// explicit external App Store handoff.
 public enum RedeemCodeURL {
     /// Base Apple offer-code redemption page (`https://apps.apple.com/redeem`).
     public static let baseURL = URL(static: "https://apps.apple.com/redeem")
@@ -64,7 +95,7 @@ public enum RedeemCodeURL {
         return components.url ?? baseURL
     }
 
-    private static func normalizedComponent(_ raw: String?) -> String? {
+    package static func normalizedComponent(_ raw: String?) -> String? {
         guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
             !trimmed.isEmpty
         else {
