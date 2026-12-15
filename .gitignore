@@ -1,0 +1,14 @@
+.build/
+.DS_Store
+.swiftpm/
+Package.resolved
+xcuserdata/
+
+# Dev-only tooling sentinel
+.dev-tooling
+
+# SPM build-tool plugin artifacts
+_swift_format_probe.*
+resource_bundle_accessor.*
+*.swiftdeps
+*.dia

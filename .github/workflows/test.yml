@@ -1,0 +1,79 @@
+name: Test
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - '[0-9]+.[0-9]+.[0-9]+*'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test-macos:
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Swift version
+        run: swift --version
+
+      - name: Run unit tests (debug)
+        run: swift test
+
+      - name: Run unit tests (release)
+        run: swift test -c release
+
+  test-linux:
+    runs-on: ubuntu-latest
+    container: swift:6.2
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Swift version
+        run: swift --version
+
+      - name: Run unit tests (Linux)
+        run: swift test
+
+  build-platforms:
+    name: Build (${{ matrix.name }})
+    runs-on: macos-26
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: iOS Simulator
+            platform: iOS Simulator
+          - name: Mac Catalyst
+            platform: macOS,variant=Mac Catalyst
+          - name: tvOS Simulator
+            platform: tvOS Simulator
+          - name: watchOS Simulator
+            platform: watchOS Simulator
+          - name: visionOS Simulator
+            platform: visionOS Simulator
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build for ${{ matrix.name }}
+        run: >-
+          xcodebuild build
+          -scheme HeirloomCore-Package
+          -destination "generic/platform=${{ matrix.platform }}"
