@@ -11,6 +11,7 @@ import FeatureFlags
 import Foundation
 import KeyValueStorage
 import Killswitch
+import LoginItem
 import PaywallCore
 import ReviewPrompt
 import Testing
@@ -245,5 +246,24 @@ struct MainActorConsumerTests {
             ReviewPromptURL.writeReviewURL(appID: "id1234567890")?.absoluteString
                 == "https://apps.apple.com/app/id1234567890?action=write-review"
         )
+
+        @MainActor
+        final class LoginBox {
+            var enabled = false
+        }
+        let loginBox = LoginBox()
+        let loginItem = LoginItemController(
+            isEnabled: { loginBox.enabled },
+            setEnabled: { loginBox.enabled = $0 },
+            mirrorStore: store
+        )
+        #expect(loginItem.isEnabled == false)
+        #expect(loginItem.setEnabled(true) == true)
+        #expect(loginItem.isEnabled == true)
+        #expect(store.value(.launchAtLoginEnabled) == true)
+        loginBox.enabled = false
+        #expect(loginItem.sync() == false)
+        #expect(loginItem.isEnabled == false)
+        #expect(store.value(.launchAtLoginEnabled) == false)
     }
 }

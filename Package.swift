@@ -25,6 +25,7 @@ let package = Package(
         .library(name: "Analytics", targets: ["Analytics"]),
         .library(name: "FeatureFlags", targets: ["FeatureFlags"]),
         .library(name: "ReviewPrompt", targets: ["ReviewPrompt"]),
+        .library(name: "LoginItem", targets: ["LoginItem"]),
     ],
     targets: [
         .target(
@@ -66,6 +67,11 @@ let package = Package(
             dependencies: ["HeirloomSupport", "KeyValueStorage"],
             swiftSettings: librarySwiftSettings
         ),
+        .target(
+            name: "LoginItem",
+            dependencies: ["HeirloomSupport", "KeyValueStorage"],
+            swiftSettings: librarySwiftSettings
+        ),
         .testTarget(
             name: "HeirloomSupportTests",
             dependencies: ["HeirloomSupport"]
@@ -99,6 +105,10 @@ let package = Package(
             dependencies: ["HeirloomSupport", "KeyValueStorage", "ReviewPrompt"]
         ),
         .testTarget(
+            name: "LoginItemTests",
+            dependencies: ["HeirloomSupport", "KeyValueStorage", "LoginItem"]
+        ),
+        .testTarget(
             name: "MainActorConsumerTests",
             dependencies: [
                 "KeyValueStorage",
@@ -108,6 +118,7 @@ let package = Package(
                 "Analytics",
                 "FeatureFlags",
                 "ReviewPrompt",
+                "LoginItem",
             ],
             swiftSettings: [.defaultIsolation(MainActor.self)]
         ),
