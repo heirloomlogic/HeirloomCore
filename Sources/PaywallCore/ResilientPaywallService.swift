@@ -174,7 +174,7 @@ extension KVKey where Value == CachedEntitlement {
 ///
 /// Back the cache with `KeychainKeyValueStore` rather than `UserDefaults` so
 /// cached entitlements are stored encrypted outside user-editable plists.
-public struct ResilientPaywallService: PaywallService {
+public struct ResilientPaywallService: PaywallService, RedeemableProductIDProvider {
     private let base: any PaywallService
     private let store: any SecureKeyValueStore
     private let maxAttempts: Int
@@ -184,6 +184,10 @@ public struct ResilientPaywallService: PaywallService {
     private let now: @Sendable () -> Date
     private let sleep: @Sendable (Duration) async throws -> Void
     private let ordering = EntitlementCacheOrdering()
+
+    package var configuredProductIDs: Set<String>? {
+        (base as? any RedeemableProductIDProvider)?.configuredProductIDs
+    }
 
     /// Creates a resilient decorator around `base`, persisting last-known-good
     /// through `store`.
