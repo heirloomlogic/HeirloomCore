@@ -25,6 +25,10 @@ package struct RedemptionToken: Hashable, Sendable {
     let rawValue: UInt64
 }
 
+package struct PurchaseToken: Hashable, Sendable {
+    let rawValue: UInt64
+}
+
 package enum OfferCodePresentationResult: Sendable {
     case redeemed(productID: String?, finish: (@Sendable () async -> Void)?)
     case failed(any Error)
@@ -47,6 +51,8 @@ public final class PaywallController {
     /// `true` while an offer-code redemption sheet, post-redemption refresh, or
     /// external redemption URL handoff is active.
     public private(set) var isRedeemingCode = false
+    /// `true` while an in-app purchase coordinated with this controller is in flight.
+    public private(set) var isPurchasing = false
     /// Human-readable description of the most recent failed refresh or restore, or `nil`.
     public private(set) var error: String?
     /// Reason supplied when a paywall presentation was requested. Non-`nil` while presented.
@@ -68,6 +74,11 @@ public final class PaywallController {
     public var isGateSatisfied: Bool { snapshot.isGateSatisfied }
     /// `true` while a paywall presentation is requested (`requestedReason != nil`).
     public var isPresented: Bool { requestedReason != nil }
+    /// `true` while any refresh, restore, offer-code redemption, or purchase
+    /// operation is active on this controller.
+    public private(set) var isBusy = false
+    /// `true` while a restore operation is still in flight on this controller.
+    package private(set) var isRestoring = false
     /// `true` after an external redemption flow (such as a pre-filled App Store
     /// redemption URL) has opened and is awaiting a foreground entitlement
     /// refresh.
@@ -91,6 +102,10 @@ public final class PaywallController {
     private let tasks = PaywallTaskRegistry()
     private var nextRedemptionToken: UInt64 = 0
     private var activeRedemptionTokens: Set<RedemptionToken> = []
+    private var nextPurchaseToken: UInt64 = 0
+    private var activePurchaseToken: PurchaseToken?
+    private var snapshotObservers: [UUID: @MainActor (EntitlementSnapshot, EntitlementSnapshot) -> Void] = [:]
+    private var resetObservers: [UUID: @MainActor () -> Void] = [:]
     #if (os(macOS) && canImport(AppKit)) || ((os(iOS) || os(visionOS)) && canImport(UIKit))
     private var foregroundActivationObserver: ForegroundActivationObserver?
     #endif
@@ -231,9 +246,9 @@ public final class PaywallController {
     /// Requests a live entitlement refresh, cancelling any earlier in-flight
     /// refresh without disturbing an active restore or newer live stream update.
     public func refresh() async {
-        isLoading = true
         error = nil
         let generation = requests.beginRead()
+        syncRequestFlags()
         let service = self.service
         let operationTask = Task {
             try await service.customerInfo()
@@ -244,10 +259,14 @@ public final class PaywallController {
     }
 
     /// Restores previously completed purchases through `service`.
+    ///
+    /// Returns without starting a restore while an in-app purchase or
+    /// offer-code redemption is active.
     public func restore() async {
-        isLoading = true
+        guard !isPurchasing, !isRedeemingCode else { return }
         error = nil
         let generation = requests.beginRestore()
+        syncRequestFlags()
         let service = self.service
         let operationTask = Task {
             try await service.restorePurchases()
@@ -295,7 +314,7 @@ public final class PaywallController {
     ///   refresh was armed; `false` otherwise.
     @discardableResult
     public func openRedeemCode(appID: String? = nil, code: String? = nil) async -> Bool {
-        guard !Task.isCancelled else { return false }
+        guard !Task.isCancelled, !isPurchasing else { return false }
         let url = RedeemCodeURL.url(appID: appID, code: code)
         if !hasCustomURLOpener, !Self.isRedeemCodeSupported {
             paywallControllerLogger.notice("Offer code redemption is unavailable on this platform.")
@@ -340,6 +359,7 @@ public final class PaywallController {
         let token = RedemptionToken(rawValue: nextRedemptionToken)
         activeRedemptionTokens.insert(token)
         isRedeemingCode = true
+        syncBusyState()
         return token
     }
 
@@ -347,7 +367,69 @@ public final class PaywallController {
     package func endRedeemingCode(_ token: RedemptionToken) -> Bool {
         let removed = activeRedemptionTokens.remove(token) != nil
         isRedeemingCode = !activeRedemptionTokens.isEmpty
+        syncBusyState()
         return removed
+    }
+
+    package func beginPurchasing() -> PurchaseToken? {
+        guard activePurchaseToken == nil, !isRedeemingCode, !requests.isRestoring else {
+            return nil
+        }
+        nextPurchaseToken &+= 1
+        let token = PurchaseToken(rawValue: nextPurchaseToken)
+        activePurchaseToken = token
+        isPurchasing = true
+        syncBusyState()
+        return token
+    }
+
+    @discardableResult
+    package func endPurchasing(_ token: PurchaseToken) -> Bool {
+        guard activePurchaseToken == token else { return false }
+        activePurchaseToken = nil
+        isPurchasing = false
+        syncBusyState()
+        return true
+    }
+
+    package func isActivePurchase(_ token: PurchaseToken) -> Bool {
+        activePurchaseToken == token
+    }
+
+    package func applyPurchasedSnapshot(
+        _ nextSnapshot: EntitlementSnapshot,
+        dismissIfUnlocked: Bool = false
+    ) {
+        applyResolvedSnapshot(nextSnapshot)
+        if dismissIfUnlocked, nextSnapshot.isPaid || nextSnapshot.isPro, requestedReason != nil {
+            requestedReason = nil
+        }
+    }
+
+    @discardableResult
+    package func addSnapshotObserver(
+        id: UUID = UUID(),
+        _ observer: @escaping @MainActor (EntitlementSnapshot, EntitlementSnapshot) -> Void
+    ) -> UUID {
+        snapshotObservers[id] = observer
+        return id
+    }
+
+    package func removeSnapshotObserver(_ id: UUID) {
+        snapshotObservers.removeValue(forKey: id)
+    }
+
+    @discardableResult
+    package func addResetObserver(
+        id: UUID = UUID(),
+        _ observer: @escaping @MainActor () -> Void
+    ) -> UUID {
+        resetObservers[id] = observer
+        return id
+    }
+
+    package func removeResetObserver(_ id: UUID) {
+        resetObservers.removeValue(forKey: id)
     }
 
     package func scheduleRedemptionRefresh(
@@ -371,7 +453,7 @@ public final class PaywallController {
         isCancellation: (any Error) -> Bool = { $0 is CancellationError },
         _ present: @MainActor () async throws -> OfferCodePresentationResult
     ) async -> RedeemCodeOutcome {
-        guard !Task.isCancelled else { return .cancelled }
+        guard !Task.isCancelled, !isPurchasing else { return .cancelled }
         let token = beginRedeemingCode()
         defer { endRedeemingCode(token) }
 
@@ -413,13 +495,22 @@ public final class PaywallController {
         tasks.cancelAll()
         requests.reset()
         activeRedemptionTokens.removeAll()
+        activePurchaseToken = nil
         snapshot = .free
         isLoading = false
+        isRestoring = false
         isRedeemingCode = false
+        isPurchasing = false
+        syncBusyState()
         error = nil
         requestedReason = nil
         clearExternalRedemptionState()
         _ = service.clearCache()
+        if !resetObservers.isEmpty {
+            for observer in Array(resetObservers.values) {
+                observer()
+            }
+        }
     }
 
     // MARK: - Internals
@@ -459,7 +550,7 @@ public final class PaywallController {
                 } else {
                     requests.endWithFailure(generation)
                     requests.failCurrentRead()
-                    isLoading = requests.isLoading
+                    syncRequestFlags()
                     self.error = error.localizedDescription
                 }
             }
@@ -473,7 +564,7 @@ public final class PaywallController {
 
     private func handleCancellation(for generation: UUID) {
         guard requests.end(generation) else { return }
-        isLoading = requests.isLoading
+        syncRequestFlags()
     }
 
     private func applyStreamSnapshot(_ nextSnapshot: EntitlementSnapshot) {
@@ -486,10 +577,35 @@ public final class PaywallController {
     }
 
     private func applyResolvedSnapshot(_ nextSnapshot: EntitlementSnapshot) {
+        let previous = snapshot
         requests.acceptResult()
         snapshot = nextSnapshot
-        isLoading = requests.isLoading
+        syncRequestFlags()
         error = nil
+        if !snapshotObservers.isEmpty {
+            for observer in Array(snapshotObservers.values) {
+                observer(previous, nextSnapshot)
+            }
+        }
+    }
+
+    private func syncRequestFlags() {
+        let nextLoading = requests.isLoading
+        if isLoading != nextLoading {
+            isLoading = nextLoading
+        }
+        let nextRestoring = requests.isRestoring
+        if isRestoring != nextRestoring {
+            isRestoring = nextRestoring
+        }
+        syncBusyState()
+    }
+
+    private func syncBusyState() {
+        let nextBusy = isLoading || isRestoring || isRedeemingCode || isPurchasing
+        if isBusy != nextBusy {
+            isBusy = nextBusy
+        }
     }
 
     private func clearExternalRedemptionState() {
@@ -708,6 +824,7 @@ private final class PaywallRequestGeneration {
     }
 
     var isLoading: Bool { currentRead != nil || restores.values.contains { $0.holdsSpinner } }
+    var isRestoring: Bool { !restores.isEmpty }
     var isObservingStream: Bool { activeStreamID != nil }
 
     func beginStream() -> UUID {
