@@ -76,7 +76,9 @@ public final class PaywallController {
     public var isPresented: Bool { requestedReason != nil }
     /// `true` while any refresh, restore, offer-code redemption, or purchase
     /// operation is active on this controller.
-    public var isBusy: Bool { isLoading || isRedeemingCode || isPurchasing }
+    public private(set) var isBusy = false
+    /// `true` while a restore operation is still in flight on this controller.
+    package private(set) var isRestoring = false
     /// `true` after an external redemption flow (such as a pre-filled App Store
     /// redemption URL) has opened and is awaiting a foreground entitlement
     /// refresh.
@@ -103,6 +105,7 @@ public final class PaywallController {
     private var nextPurchaseToken: UInt64 = 0
     private var activePurchaseToken: PurchaseToken?
     private var snapshotObservers: [UUID: @MainActor (EntitlementSnapshot, EntitlementSnapshot) -> Void] = [:]
+    private var resetObservers: [UUID: @MainActor () -> Void] = [:]
     #if (os(macOS) && canImport(AppKit)) || ((os(iOS) || os(visionOS)) && canImport(UIKit))
     private var foregroundActivationObserver: ForegroundActivationObserver?
     #endif
@@ -243,9 +246,9 @@ public final class PaywallController {
     /// Requests a live entitlement refresh, cancelling any earlier in-flight
     /// refresh without disturbing an active restore or newer live stream update.
     public func refresh() async {
-        isLoading = true
         error = nil
         let generation = requests.beginRead()
+        syncRequestFlags()
         let service = self.service
         let operationTask = Task {
             try await service.customerInfo()
@@ -261,9 +264,9 @@ public final class PaywallController {
     /// offer-code redemption is active.
     public func restore() async {
         guard !isPurchasing, !isRedeemingCode else { return }
-        isLoading = true
         error = nil
         let generation = requests.beginRestore()
+        syncRequestFlags()
         let service = self.service
         let operationTask = Task {
             try await service.restorePurchases()
@@ -356,6 +359,7 @@ public final class PaywallController {
         let token = RedemptionToken(rawValue: nextRedemptionToken)
         activeRedemptionTokens.insert(token)
         isRedeemingCode = true
+        syncBusyState()
         return token
     }
 
@@ -363,10 +367,9 @@ public final class PaywallController {
     package func endRedeemingCode(_ token: RedemptionToken) -> Bool {
         let removed = activeRedemptionTokens.remove(token) != nil
         isRedeemingCode = !activeRedemptionTokens.isEmpty
+        syncBusyState()
         return removed
     }
-
-    package var isRestoring: Bool { requests.isRestoring }
 
     package func beginPurchasing() -> PurchaseToken? {
         guard activePurchaseToken == nil, !isRedeemingCode, !requests.isRestoring else {
@@ -376,6 +379,7 @@ public final class PaywallController {
         let token = PurchaseToken(rawValue: nextPurchaseToken)
         activePurchaseToken = token
         isPurchasing = true
+        syncBusyState()
         return token
     }
 
@@ -384,6 +388,7 @@ public final class PaywallController {
         guard activePurchaseToken == token else { return false }
         activePurchaseToken = nil
         isPurchasing = false
+        syncBusyState()
         return true
     }
 
@@ -412,6 +417,19 @@ public final class PaywallController {
 
     package func removeSnapshotObserver(_ id: UUID) {
         snapshotObservers.removeValue(forKey: id)
+    }
+
+    @discardableResult
+    package func addResetObserver(
+        id: UUID = UUID(),
+        _ observer: @escaping @MainActor () -> Void
+    ) -> UUID {
+        resetObservers[id] = observer
+        return id
+    }
+
+    package func removeResetObserver(_ id: UUID) {
+        resetObservers.removeValue(forKey: id)
     }
 
     package func scheduleRedemptionRefresh(
@@ -480,12 +498,19 @@ public final class PaywallController {
         activePurchaseToken = nil
         snapshot = .free
         isLoading = false
+        isRestoring = false
         isRedeemingCode = false
         isPurchasing = false
+        syncBusyState()
         error = nil
         requestedReason = nil
         clearExternalRedemptionState()
         _ = service.clearCache()
+        if !resetObservers.isEmpty {
+            for observer in Array(resetObservers.values) {
+                observer()
+            }
+        }
     }
 
     // MARK: - Internals
@@ -525,7 +550,7 @@ public final class PaywallController {
                 } else {
                     requests.endWithFailure(generation)
                     requests.failCurrentRead()
-                    isLoading = requests.isLoading
+                    syncRequestFlags()
                     self.error = error.localizedDescription
                 }
             }
@@ -539,7 +564,7 @@ public final class PaywallController {
 
     private func handleCancellation(for generation: UUID) {
         guard requests.end(generation) else { return }
-        isLoading = requests.isLoading
+        syncRequestFlags()
     }
 
     private func applyStreamSnapshot(_ nextSnapshot: EntitlementSnapshot) {
@@ -555,12 +580,31 @@ public final class PaywallController {
         let previous = snapshot
         requests.acceptResult()
         snapshot = nextSnapshot
-        isLoading = requests.isLoading
+        syncRequestFlags()
         error = nil
         if !snapshotObservers.isEmpty {
             for observer in Array(snapshotObservers.values) {
                 observer(previous, nextSnapshot)
             }
+        }
+    }
+
+    private func syncRequestFlags() {
+        let nextLoading = requests.isLoading
+        if isLoading != nextLoading {
+            isLoading = nextLoading
+        }
+        let nextRestoring = requests.isRestoring
+        if isRestoring != nextRestoring {
+            isRestoring = nextRestoring
+        }
+        syncBusyState()
+    }
+
+    private func syncBusyState() {
+        let nextBusy = isLoading || isRestoring || isRedeemingCode || isPurchasing
+        if isBusy != nextBusy {
+            isBusy = nextBusy
         }
     }
 

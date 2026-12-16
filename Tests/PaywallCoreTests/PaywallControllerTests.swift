@@ -276,6 +276,63 @@ struct PaywallControllerTests {
         #expect(controller.isPresented == true)
         #expect(observed.count == 2)
     }
+
+    @Test("isBusy stays true while restore is still active after a live stream update clears isLoading")
+    func isBusyStaysTrueWhileRestoreActiveAfterStreamResolves() async throws {
+        let restoreGate = AsyncGate()
+        let streamHolder = Mutex<AsyncStream<EntitlementSnapshot>.Continuation?>(nil)
+        let service = StreamAndRestorePaywallService(
+            onRestore: {
+                await restoreGate.wait()
+                return EntitlementSnapshot(isPro: true)
+            },
+            makeStream: {
+                AsyncStream { continuation in
+                    streamHolder.withLock { $0 = continuation }
+                }
+            }
+        )
+        let controller = PaywallController(service: service, openURL: { _ in })
+        controller.startObserving()
+        for _ in 0..<50 where streamHolder.withLock({ $0 }) == nil {
+            await Task.yield()
+        }
+
+        let restoreTask = Task { await controller.restore() }
+        await restoreGate.waitUntilParked()
+        #expect(controller.isRestoring == true)
+        #expect(controller.isLoading == true)
+        #expect(controller.isBusy == true)
+
+        // Live stream update clears isLoading while restore is still suspended.
+        let continuation = try #require(streamHolder.withLock { $0 })
+        continuation.yield(EntitlementSnapshot(isPro: false, source: .live))
+        for _ in 0..<50 where controller.isLoading {
+            await Task.yield()
+        }
+        #expect(controller.isLoading == false)
+        #expect(controller.isRestoring == true)
+        #expect(controller.isBusy == true)
+        #expect(controller.beginPurchasing() == nil)
+
+        await restoreGate.release()
+        await restoreTask.value
+        #expect(controller.isRestoring == false)
+        #expect(controller.isBusy == false)
+        let token = try #require(controller.beginPurchasing())
+        #expect(controller.endPurchasing(token) == true)
+
+        controller.stopObserving()
+        continuation.finish()
+    }
+}
+
+private struct StreamAndRestorePaywallService: PaywallService {
+    let onRestore: @Sendable () async throws -> EntitlementSnapshot
+    let makeStream: @Sendable () -> AsyncStream<EntitlementSnapshot>
+    func customerInfo() async throws -> EntitlementSnapshot { .free }
+    func customerInfoStream() -> AsyncStream<EntitlementSnapshot> { makeStream() }
+    func restorePurchases() async throws -> EntitlementSnapshot { try await onRestore() }
 }
 
 private actor AsyncGate {

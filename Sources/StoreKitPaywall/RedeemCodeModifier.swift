@@ -153,13 +153,25 @@ enum RedeemCodeSheetCoordinator {
         isBlocked: Bool = false
     ) -> Binding<Bool> {
         let hasPrefilledCode = RedeemCodeURL.normalizedComponent(code) != nil
-        let canPresent = !hasPrefilledCode && !isBlocked
         return Binding(
-            get: { isPresented.wrappedValue && canPresent },
+            get: { isPresented.wrappedValue && !hasPrefilledCode && !isBlocked },
             set: { newValue in
-                guard canPresent else { return }
+                guard !hasPrefilledCode else { return }
+                guard !isBlocked || !newValue else { return }
                 isPresented.wrappedValue = newValue
             }
+        )
+    }
+
+    static func handlePurchasingChange(
+        isPurchasing: Bool,
+        isPresented: Binding<Bool>,
+        onCompletion: (@MainActor (RedeemCodeOutcome) -> Void)?
+    ) {
+        guard isPurchasing, isPresented.wrappedValue else { return }
+        scheduleBlockedPresentationCancellation(
+            isPresented: isPresented,
+            onCompletion: onCompletion
         )
     }
 
@@ -395,6 +407,13 @@ struct RedeemCodeSheetModifier: ViewModifier {
                         completion(accepted)
                     }
                 },
+                onCompletion: onCompletion
+            )
+        }
+        .onChange(of: controller.isPurchasing) { _, isPurchasing in
+            RedeemCodeSheetCoordinator.handlePurchasingChange(
+                isPurchasing: isPurchasing,
+                isPresented: $isPresented,
                 onCompletion: onCompletion
             )
         }

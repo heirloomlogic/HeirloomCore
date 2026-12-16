@@ -600,6 +600,153 @@ struct StoreKitPurchaseCoordinatorTests {
         #expect(controller.isPresented == false)
         #expect(coordinator.notice == nil)
     }
+
+    @Test("loadProduct(id:) does not poison full-catalog cache for subsequent loadProducts()")
+    func singleProductLoadDoesNotPoisonCatalogCache() async {
+        let controller = PaywallController(service: MockPaywallService(), openURL: { _ in })
+        let catalogLoads = Mutex(0)
+        let coordinator = StoreKitPurchaseCoordinator(
+            controller: controller,
+            loadProducts: {
+                catalogLoads.withLock { $0 += 1 }
+                return [monthlyProduct, lifetimeProduct]
+            },
+            loadProduct: { _ in lifetimeProduct },
+            purchaseProduct: { _ in .userCancelled }
+        )
+
+        let single = await coordinator.loadProduct(id: lifetimeProduct.id)
+        #expect(single == lifetimeProduct)
+        #expect(coordinator.products == [lifetimeProduct])
+        #expect(catalogLoads.withLock { $0 } == 0)
+
+        let catalog = await coordinator.loadProducts()
+        #expect(catalogLoads.withLock { $0 } == 1)
+        #expect(catalog == [monthlyProduct, lifetimeProduct])
+        #expect(coordinator.products == [monthlyProduct, lifetimeProduct])
+
+        // Subsequent non-forced call now uses the full-catalog cache.
+        let cached = await coordinator.loadProducts()
+        #expect(catalogLoads.withLock { $0 } == 1)
+        #expect(cached == [monthlyProduct, lifetimeProduct])
+    }
+
+    @Test("controller.reset clears purchasingProductID immediately while purchase is still suspended")
+    func resetClearsPurchasingProductIDImmediately() async {
+        let gate = CoordinatorTestGate()
+        let controller = PaywallController(service: MockPaywallService(), openURL: { _ in })
+        let coordinator = StoreKitPurchaseCoordinator(
+            controller: controller,
+            loadProducts: { [lifetimeProduct] },
+            purchaseProduct: { _ in
+                await gate.wait()
+                return .userCancelled
+            }
+        )
+
+        let purchaseTask = Task { await coordinator.purchase(lifetimeProduct) }
+        await gate.waitUntilParked()
+        #expect(coordinator.isPurchasing == true)
+        #expect(coordinator.purchasingProductID == lifetimeProduct.id)
+
+        controller.reset()
+        #expect(controller.isPurchasing == false)
+        #expect(coordinator.isPurchasing == false)
+        #expect(coordinator.purchasingProductID == nil)
+
+        await gate.release()
+        _ = await purchaseTask.value
+        #expect(coordinator.purchasingProductID == nil)
+    }
+
+    @Test(
+        "Product.PurchaseError.productUnavailable maps to .productUnavailable and superseded fallback sets no notice"
+    )
+    func storeKitProductUnavailableAndFallbackSupersession() async {
+        let controller = PaywallController(service: MockPaywallService(), openURL: { _ in })
+        let gate1 = CoordinatorTestGate()
+        let callCount = Mutex(0)
+        let coordinator = StoreKitPurchaseCoordinator(
+            controller: controller,
+            loadProducts: {
+                let call = callCount.withLock { count -> Int in
+                    count += 1
+                    return count
+                }
+                if call == 1 {
+                    await gate1.wait()
+                    return []
+                }
+                return [lifetimeProduct]
+            },
+            purchaseProduct: { _ in
+                throw Product.PurchaseError.productUnavailable
+            }
+        )
+
+        // 1. Native StoreKit Product.PurchaseError.productUnavailable classifies as .productUnavailable.
+        let outcome = await coordinator.purchase(lifetimeProduct)
+        #expect(outcome == nil)
+        #expect(coordinator.notice == .productUnavailable)
+        coordinator.clearNotice()
+
+        // 2. Superseded fallback loadProduct(id:) when forceReload races must not leave stale .productUnavailable.
+        let fallbackTask = Task { await coordinator.loadProduct(id: monthlyProduct.id) }
+        await gate1.waitUntilParked()
+        let freshCatalog = await coordinator.loadProducts(forceReload: true)
+        #expect(freshCatalog == [lifetimeProduct])
+        #expect(coordinator.notice == nil)
+
+        await gate1.release()
+        _ = await fallbackTask.value
+        // Stale superseded call must not overwrite notice after fresh catalog loaded.
+        #expect(coordinator.notice == nil)
+    }
+
+    #if canImport(SwiftUI)
+    @Test("nativeSheetBinding allows dismissal writes while blocked and purchasing transition cancels presentation")
+    func nativeSheetBindingPropagatesDismissalWhenBlocked() async {
+        var presented = true
+        let binding = Binding(get: { presented }, set: { presented = $0 })
+        let native = RedeemCodeSheetCoordinator.nativeSheetBinding(
+            isPresented: binding,
+            code: nil,
+            isBlocked: true
+        )
+        #expect(native.wrappedValue == false)
+        // Dismissal write (false) must propagate so isPresented does not stay stuck true post-purchase.
+        native.wrappedValue = false
+        #expect(presented == false)
+        // Presentation write (true) remains blocked.
+        native.wrappedValue = true
+        #expect(presented == false)
+
+        // When isPurchasing transitions to true while isPresented is true, presentation cancels cleanly.
+        presented = true
+        var outcome: RedeemCodeOutcome?
+        RedeemCodeSheetCoordinator.handlePurchasingChange(
+            isPurchasing: false,
+            isPresented: binding,
+            onCompletion: { outcome = $0 }
+        )
+        #expect(presented == true)
+        #expect(outcome == nil)
+
+        RedeemCodeSheetCoordinator.handlePurchasingChange(
+            isPurchasing: true,
+            isPresented: binding,
+            onCompletion: { outcome = $0 }
+        )
+        for _ in 0..<50 where outcome == nil {
+            await Task.yield()
+        }
+        #expect(presented == false)
+        guard case .cancelled = outcome else {
+            Issue.record("Expected .cancelled outcome when purchase starts while isPresented is true")
+            return
+        }
+    }
+    #endif
     #endif
 }
 #endif

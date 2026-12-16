@@ -102,6 +102,8 @@ public final class StoreKitPurchaseCoordinator {
     private nonisolated let snapshotObserverID: UUID
 
     private var productLoadGeneration: UInt64 = 0
+    private var hasLoadedFullCatalog = false
+    private var lastCompletedCatalogGeneration: UInt64 = 0
     private var activeAllProductsLoad: ActiveAllProductsLoad?
     private var activeSingleProductLoads: [String: ActiveSingleProductLoad] = [:]
     private var activePurchaseToken: PurchaseToken?
@@ -248,6 +250,7 @@ public final class StoreKitPurchaseCoordinator {
         let observerID = snapshotObserverID
         Task { @MainActor [weak controller] in
             controller?.removeSnapshotObserver(observerID)
+            controller?.removeResetObserver(observerID)
         }
     }
 
@@ -279,9 +282,15 @@ public final class StoreKitPurchaseCoordinator {
     /// - Returns: The currently cached ``products`` after the load completes.
     @discardableResult
     public func loadProducts(forceReload: Bool = false) async -> [StoreKitProduct] {
-        guard !Task.isCancelled else { return products }
-        if !forceReload, !products.isEmpty {
-            return products
+        await loadProductsInternal(forceReload: forceReload).products
+    }
+
+    private func loadProductsInternal(
+        forceReload: Bool
+    ) async -> (products: [StoreKitProduct], completedCurrentLoad: Bool) {
+        guard !Task.isCancelled else { return (products, false) }
+        if !forceReload, hasLoadedFullCatalog, !products.isEmpty {
+            return (products, true)
         }
         let waiterID = UUID()
         if !forceReload, var existing = activeAllProductsLoad {
@@ -339,9 +348,9 @@ public final class StoreKitPurchaseCoordinator {
         }
 
         guard let singleLoader = loadProductHandler else {
-            _ = await loadProducts(forceReload: forceReload)
+            let loadResult = await loadProductsInternal(forceReload: forceReload)
             let matched = product(id: productID)
-            if matched == nil, !Task.isCancelled, notice == nil {
+            if matched == nil, loadResult.completedCurrentLoad, !Task.isCancelled, notice == nil {
                 notice = .productUnavailable
             }
             return matched
@@ -483,36 +492,44 @@ public final class StoreKitPurchaseCoordinator {
                 self.controller.requestedReason = nil
             }
         }
+        controller.addResetObserver(id: snapshotObserverID) { [weak self] in
+            guard let self else { return }
+            self.activePurchaseToken = nil
+            self.purchasingProductID = nil
+        }
     }
 
     private func awaitAllProductsTask(
         _ task: Task<[StoreKitProduct], any Error>,
         waiterID: UUID,
         generation: UInt64
-    ) async -> [StoreKitProduct] {
+    ) async -> (products: [StoreKitProduct], completedCurrentLoad: Bool) {
         await withTaskCancellationHandler {
             let result = await task.result
             if Task.isCancelled {
                 cancelAllProductsWaiter(waiterID: waiterID, generation: generation)
-                return products
+                return (products, false)
             }
             guard settleAllProductsLoad(generation: generation) else {
-                return products
+                return (products, generation == lastCompletedCatalogGeneration)
             }
 
             switch result {
             case .success(let loaded):
                 hasAttemptedProductLoad = true
                 products = loaded
+                hasLoadedFullCatalog = !loaded.isEmpty
+                lastCompletedCatalogGeneration = generation
                 if loaded.isEmpty {
                     setUnavailableNoticeIfAllowed()
                 } else {
                     clearLoadFailureNotice()
                 }
+                return (products, true)
             case .failure(let error):
                 handleLoadError(error)
+                return (products, false)
             }
-            return products
         } onCancel: {
             Task { @MainActor [weak self] in
                 self?.cancelAllProductsWaiter(waiterID: waiterID, generation: generation)
@@ -714,6 +731,9 @@ public final class StoreKitPurchaseCoordinator {
     }
 
     private func isProductUnavailableError(_ error: any Error) -> Bool {
+        if let purchaseError = error as? Product.PurchaseError, purchaseError == .productUnavailable {
+            return true
+        }
         guard let storeKitPaywallError = error as? StoreKitPaywallError else { return false }
         switch storeKitPaywallError {
         case .productNotFound, .unconfiguredProduct:
