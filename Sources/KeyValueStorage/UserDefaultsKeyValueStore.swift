@@ -16,6 +16,21 @@ public import os
 ///
 /// All values are JSON-encoded as `Data` and read back through `Codable`.
 ///
+/// ## Wire Format
+///
+/// Each value written through ``setValue(_:for:)`` is encoded directly with
+/// `encoder` (default: `JSONEncoder()`) and stored as raw `Data` under
+/// ``KVKey/name`` via `UserDefaults.set(_:forKey:)`, with no wrapper object or
+/// envelope. Removing a value calls `UserDefaults.removeObject(forKey:)`.
+///
+/// This raw JSON `Data` format is stable so lightweight extensions (such as
+/// WidgetKit, Watch, or App Intents targets) that skip linking
+/// `KeyValueStorage` can read the shared App Group `UserDefaults` suite with
+/// `UserDefaults.data(forKey:)` and decode payloads directly with a matching
+/// `JSONDecoder`.
+///
+/// ## Security
+///
 /// This type intentionally does **not** conform to ``SecureKeyValueStore``:
 /// `UserDefaults` is stored as a user-editable property list and included in
 /// unencrypted device backups. Use `KeychainKeyValueStore` for cached
@@ -59,6 +74,91 @@ public struct UserDefaultsKeyValueStore: KeyValueStore, @unchecked Sendable {
         self.encoder = encoder
         self.decoder = decoder
         self.logger = KitLogger(logger)
+    }
+    #endif
+
+    /// Creates a store backed by the platform-resolved App Group `UserDefaults`
+    /// suite, returning `nil` if the suite cannot be opened.
+    ///
+    /// Callers can fall back to `UserDefaultsKeyValueStore()` (`.standard`)
+    /// when this initializer returns `nil`.
+    ///
+    /// - Parameters:
+    ///   - appGroupIdentifier: The base App Group identifier (for example
+    ///     `"group.com.example.app"`).
+    ///   - teamIdentifier: The Apple Developer Team ID (for example
+    ///     `"TEAMID1234"` or `"TEAMID1234."`).
+    ///   - format: Suite naming format. Defaults to
+    ///     ``AppGroupDefaults/SuiteFormat/current``.
+    ///   - encoder: JSON encoder used to serialize values.
+    ///   - decoder: JSON decoder used to deserialize values.
+    ///   - subsystem: Logging subsystem for failure diagnostics.
+    ///   - category: Logging category for failure diagnostics.
+    public init?(
+        appGroupIdentifier: String,
+        teamIdentifier: String,
+        format: AppGroupDefaults.SuiteFormat = .current,
+        encoder: JSONEncoder = JSONEncoder(),
+        decoder: JSONDecoder = JSONDecoder(),
+        subsystem: String = "com.heirloomlogic.core",
+        category: String = "kvstore"
+    ) {
+        guard
+            let suite = AppGroupDefaults.userDefaults(
+                groupIdentifier: appGroupIdentifier,
+                teamIdentifier: teamIdentifier,
+                format: format
+            )
+        else {
+            return nil
+        }
+        self.init(
+            suite: suite,
+            encoder: encoder,
+            decoder: decoder,
+            subsystem: subsystem,
+            category: category
+        )
+    }
+
+    #if canImport(os)
+    /// Creates a store backed by the platform-resolved App Group `UserDefaults`
+    /// suite, logging failures to the supplied `os.Logger` and returning `nil`
+    /// if the suite cannot be opened.
+    ///
+    /// - Parameters:
+    ///   - appGroupIdentifier: The base App Group identifier (for example
+    ///     `"group.com.example.app"`).
+    ///   - teamIdentifier: The Apple Developer Team ID (for example
+    ///     `"TEAMID1234"` or `"TEAMID1234."`).
+    ///   - format: Suite naming format. Defaults to
+    ///     ``AppGroupDefaults/SuiteFormat/current``.
+    ///   - encoder: JSON encoder used to serialize values.
+    ///   - decoder: JSON decoder used to deserialize values.
+    ///   - logger: `os.Logger` used for failure logging.
+    public init?(
+        appGroupIdentifier: String,
+        teamIdentifier: String,
+        format: AppGroupDefaults.SuiteFormat = .current,
+        encoder: JSONEncoder = JSONEncoder(),
+        decoder: JSONDecoder = JSONDecoder(),
+        logger: Logger
+    ) {
+        guard
+            let suite = AppGroupDefaults.userDefaults(
+                groupIdentifier: appGroupIdentifier,
+                teamIdentifier: teamIdentifier,
+                format: format
+            )
+        else {
+            return nil
+        }
+        self.init(
+            suite: suite,
+            encoder: encoder,
+            decoder: decoder,
+            logger: logger
+        )
     }
     #endif
 
@@ -116,5 +216,22 @@ public struct UserDefaultsKeyValueStore: KeyValueStore, @unchecked Sendable {
     /// Returns `true` if the key has any stored value.
     public func contains<Value>(_ key: KVKey<Value>) -> Bool {
         defaults.object(forKey: key.name) != nil
+    }
+
+    /// Copies raw `Data` values from `source` into this store's backing
+    /// `UserDefaults` suite for each key in `keys` that is not already present.
+    ///
+    /// Existing destination objects are never overwritten and `source` is left
+    /// unmodified, so running this on every launch is idempotent.
+    ///
+    /// - Parameters:
+    ///   - source: The `UserDefaults` suite to seed missing values from
+    ///     (typically `.standard`).
+    ///   - keys: The key names to inspect and copy when missing in this store.
+    /// - Returns: The keys whose raw `Data` values were newly copied, in input
+    ///   order without duplicates.
+    @discardableResult
+    public func seedMissingValues(from source: UserDefaults, keys: [String]) -> [String] {
+        defaults.seedMissingValues(from: source, keys: keys)
     }
 }

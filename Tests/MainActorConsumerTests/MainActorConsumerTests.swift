@@ -30,6 +30,48 @@ struct MainActorConsumerTests {
         let deviceID = store.deviceIdentity()
         #expect(!deviceID.isEmpty)
 
+        let groupID = "heirloomcore.tests.mainactor.\(UUID().uuidString)"
+        let teamID = "TEAMID1234"
+        let resolvedSuiteName = AppGroupDefaults.suiteName(
+            groupIdentifier: groupID,
+            teamIdentifier: teamID
+        )
+        #expect(!resolvedSuiteName.isEmpty)
+        #expect(
+            AppGroupDefaults.suiteName(
+                groupIdentifier: "group.com.example.app",
+                teamIdentifier: teamID,
+                format: .teamPrefixed
+            ) == "TEAMID1234.group.com.example.app"
+        )
+        #expect(
+            AppGroupDefaults.suiteName(
+                groupIdentifier: "group.com.example.app",
+                teamIdentifier: teamID,
+                format: .bare
+            ) == "group.com.example.app"
+        )
+        let sourceSuiteName = "heirloomcore.tests.mainactor.src.\(UUID().uuidString)"
+        let sourceDefaults = try #require(UserDefaults(suiteName: sourceSuiteName))
+        defer { sourceDefaults.removePersistentDomain(forName: sourceSuiteName) }
+        let appGroupDefaults = try #require(
+            AppGroupDefaults.userDefaults(groupIdentifier: groupID, teamIdentifier: teamID)
+        )
+        defer { appGroupDefaults.removePersistentDomain(forName: resolvedSuiteName) }
+        let appGroupStore = try #require(
+            UserDefaultsKeyValueStore(appGroupIdentifier: groupID, teamIdentifier: teamID)
+        )
+        let migratedKey = KVKey<String>("mainactor.migrated")
+        let sourceKVStore = UserDefaultsKeyValueStore(suite: sourceDefaults)
+        sourceKVStore.setValue("carried-over", for: migratedKey)
+        #expect(appGroupStore.seedMissingValues(from: sourceDefaults, keys: [migratedKey.name]) == [migratedKey.name])
+        #expect(appGroupStore.value(migratedKey) == "carried-over")
+        #expect(appGroupDefaults.seedMissingValues(from: sourceDefaults, keys: [migratedKey.name]).isEmpty)
+        let detachedRead = await Task.detached {
+            appGroupStore.value(migratedKey)
+        }.value
+        #expect(detachedRead == "carried-over")
+
         let paywallService = SimulatedPaywallService()
         await paywallService.grantPro()
         let paywall = PaywallController(service: paywallService, openURL: { _ in })
