@@ -149,16 +149,29 @@ final class RedemptionPresentationState: Sendable {
 enum RedeemCodeSheetCoordinator {
     static func nativeSheetBinding(
         isPresented: Binding<Bool>,
-        code: String?
+        code: String?,
+        isBlocked: Bool = false
     ) -> Binding<Bool> {
         let hasPrefilledCode = RedeemCodeURL.normalizedComponent(code) != nil
+        let canPresent = !hasPrefilledCode && !isBlocked
         return Binding(
-            get: { isPresented.wrappedValue && !hasPrefilledCode },
+            get: { isPresented.wrappedValue && canPresent },
             set: { newValue in
-                guard !hasPrefilledCode else { return }
+                guard canPresent else { return }
                 isPresented.wrappedValue = newValue
             }
         )
+    }
+
+    static func scheduleBlockedPresentationCancellation(
+        isPresented: Binding<Bool>,
+        onCompletion: (@MainActor (RedeemCodeOutcome) -> Void)?
+    ) {
+        Task { @MainActor in
+            guard isPresented.wrappedValue else { return }
+            isPresented.wrappedValue = false
+            onCompletion?(.cancelled)
+        }
     }
 
     static func handleLegacyCompletion(
@@ -270,6 +283,10 @@ enum RedeemCodeSheetCoordinator {
         Task { @MainActor in
             guard isPresented.wrappedValue else { return }
             isPresented.wrappedValue = false
+            guard !controller.isPurchasing else {
+                onCompletion?(.cancelled)
+                return
+            }
             let url = RedeemCodeURL.url(appID: appID, code: code)
             if controller.hasCustomURLOpener {
                 let opened = await controller.openRedeemCode(appID: appID, code: code)
@@ -331,12 +348,13 @@ struct RedeemCodeSheetModifier: ViewModifier {
     func body(content: Content) -> some View {
         #if os(iOS) || os(macOS) || os(visionOS)
         let hasPrefilledCode = RedeemCodeURL.normalizedComponent(code) != nil
-        let isNativePresented = isPresented && !hasPrefilledCode
+        let isNativePresented = isPresented && !hasPrefilledCode && !controller.isPurchasing
         nativeOfferCodeSheet(
             for: content,
             binding: RedeemCodeSheetCoordinator.nativeSheetBinding(
                 isPresented: $isPresented,
-                code: code
+                code: code,
+                isBlocked: controller.isPurchasing
             )
         )
         .task(
@@ -357,7 +375,15 @@ struct RedeemCodeSheetModifier: ViewModifier {
             }
         }
         .onChange(of: isPresented, initial: true) { _, newValue in
-            guard newValue, RedeemCodeURL.normalizedComponent(code) != nil else { return }
+            guard newValue else { return }
+            if controller.isPurchasing {
+                RedeemCodeSheetCoordinator.scheduleBlockedPresentationCancellation(
+                    isPresented: $isPresented,
+                    onCompletion: onCompletion
+                )
+                return
+            }
+            guard RedeemCodeURL.normalizedComponent(code) != nil else { return }
             let openURLAction = openURL
             RedeemCodeSheetCoordinator.scheduleExternalURLHandoff(
                 isPresented: $isPresented,

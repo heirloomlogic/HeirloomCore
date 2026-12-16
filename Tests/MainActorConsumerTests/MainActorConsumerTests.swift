@@ -112,6 +112,47 @@ struct MainActorConsumerTests {
             trial: .days(14, anchor: .appTransaction(fallbackStore: store))
         )
         #expect(config.allProductIDs == ["com.example.lifetime"])
+        let sampleProduct = StoreKitProduct(
+            id: "com.example.lifetime",
+            displayName: "Pro Lifetime",
+            description: "Permanent unlock.",
+            displayPrice: "$19.99",
+            price: 19.99,
+            kind: .lifetime
+        )
+        let mockStoreKitService = StoreKitPaywallService.mock(
+            configuration: config,
+            products: [sampleProduct],
+            isPro: true,
+            hasPermanentLicense: true
+        )
+        let purchaseController = PaywallController(service: mockStoreKitService, openURL: { _ in })
+        #expect(purchaseController.isPurchasing == false)
+        #expect(purchaseController.isBusy == false)
+        let purchaseCoordinator = StoreKitPurchaseCoordinator(
+            service: mockStoreKitService,
+            controller: purchaseController
+        )
+        let loadedProducts = await purchaseCoordinator.loadProducts()
+        #expect(loadedProducts == [sampleProduct])
+        #expect(purchaseCoordinator.primaryProduct == sampleProduct)
+        #if !os(visionOS)
+        let purchaseOutcome = await purchaseCoordinator.purchase(sampleProduct)
+        #expect(purchaseOutcome == .purchased(EntitlementSnapshot(isPro: true, hasPermanentLicense: true)))
+        #expect(purchaseController.isPaid == true)
+        #endif
+        let injectableCoordinator = StoreKitPurchaseCoordinator(
+            controller: PaywallController(service: MockPaywallService(), openURL: { _ in }),
+            loadProducts: { [sampleProduct] },
+            purchaseProduct: { _ in .pending }
+        )
+        _ = await injectableCoordinator.loadProduct(id: sampleProduct.id)
+        #if !os(visionOS)
+        _ = await injectableCoordinator.purchase(sampleProduct.id)
+        #expect(injectableCoordinator.notice == .pendingApproval)
+        injectableCoordinator.clearNotice()
+        #expect(injectableCoordinator.notice == nil)
+        #endif
         #if canImport(SwiftUI)
         var presented = false
         let binding = Binding(get: { presented }, set: { presented = $0 })

@@ -153,6 +153,129 @@ struct PaywallControllerTests {
         await staleRefresh.value
         #expect(controller.hasPermanentLicense == true)
     }
+
+    @Test("purchase tokens enforce single-flight mutual exclusion with restore and redemption and survive reset")
+    func purchaseTokenCoordinationAndMutualExclusion() async throws {
+        let restoreGate = AsyncGate()
+        let restoreCalls = Mutex(0)
+        let openedURLs = Mutex<[URL]>([])
+        let service = CallbackPaywallService(
+            onCustomerInfo: { .free },
+            onRestore: {
+                restoreCalls.withLock { $0 += 1 }
+                await restoreGate.wait()
+                return EntitlementSnapshot(isPro: true)
+            }
+        )
+        let controller = PaywallController(
+            service: service,
+            openURL: { url in
+                openedURLs.withLock { $0.append(url) }
+                return true
+            }
+        )
+
+        #expect(controller.isPurchasing == false)
+        #expect(controller.isBusy == false)
+
+        // Single-flight purchase token blocks concurrent purchase, restore, and offer-code redemption.
+        let token1 = try #require(controller.beginPurchasing())
+        #expect(controller.isPurchasing == true)
+        #expect(controller.isBusy == true)
+        #expect(controller.isActivePurchase(token1) == true)
+        #expect(controller.beginPurchasing() == nil)
+
+        await controller.restore()
+        #expect(restoreCalls.withLock { $0 } == 0)
+
+        let openedWhilePurchasing = await controller.openRedeemCode(appID: "123", code: "PROMO")
+        #expect(openedWhilePurchasing == false)
+        #expect(openedURLs.withLock { $0 }.isEmpty)
+
+        let redemptionOutcome = await controller.performOfferCodeRedemption {
+            Issue.record("Offer-code redemption must not present while purchasing")
+            return .redeemed(productID: nil, finish: nil)
+        }
+        guard case .cancelled = redemptionOutcome else {
+            Issue.record("Expected .cancelled outcome while purchasing")
+            return
+        }
+
+        // Reset invalidates token1 without allowing stale endPurchasing to clear a newer purchase.
+        controller.reset()
+        #expect(controller.isPurchasing == false)
+        #expect(controller.isActivePurchase(token1) == false)
+
+        let token2 = try #require(controller.beginPurchasing())
+        #expect(controller.endPurchasing(token1) == false)
+        #expect(controller.isPurchasing == true)
+        #expect(controller.isActivePurchase(token2) == true)
+        #expect(controller.endPurchasing(token2) == true)
+        #expect(controller.isPurchasing == false)
+        #expect(controller.isBusy == false)
+
+        // Active redemption blocks both purchase and restore.
+        let redeemToken = controller.beginRedeemingCode()
+        #expect(controller.isBusy == true)
+        #expect(controller.beginPurchasing() == nil)
+        await controller.restore()
+        #expect(restoreCalls.withLock { $0 } == 0)
+        controller.endRedeemingCode(redeemToken)
+
+        // Active restore blocks purchase until restore finishes.
+        let restoreTask = Task { await controller.restore() }
+        await restoreGate.waitUntilParked()
+        #expect(controller.isRestoring == true)
+        #expect(controller.isBusy == true)
+        #expect(controller.beginPurchasing() == nil)
+
+        await restoreGate.release()
+        await restoreTask.value
+        #expect(controller.isRestoring == false)
+        #expect(controller.isPro == true)
+        let token3 = try #require(controller.beginPurchasing())
+        #expect(controller.endPurchasing(token3) == true)
+    }
+
+    @Test("applyPurchasedSnapshot updates entitlements, notifies observers, and conditionally dismisses")
+    func applyPurchasedSnapshotAndObservers() {
+        let controller = PaywallController(service: MockPaywallService(), openURL: { _ in })
+        var observed: [(EntitlementSnapshot, EntitlementSnapshot)] = []
+        let observerID = controller.addSnapshotObserver { previous, current in
+            observed.append((previous, current))
+        }
+
+        // Unpaid app-level reverse trial does not auto-dismiss paywall.
+        controller.request(reason: "upgrade")
+        let reverseTrial = EntitlementSnapshot(
+            isPro: false,
+            hasPermanentLicense: false,
+            trial: .active(
+                startedAt: Date(timeIntervalSince1970: 1_700_000_000),
+                expiresAt: Date(timeIntervalSince1970: 1_700_086_400)
+            )
+        )
+        controller.applyPurchasedSnapshot(reverseTrial, dismissIfUnlocked: true)
+        #expect(controller.snapshot == reverseTrial)
+        #expect(controller.isPresented == true)
+        #expect(observed.count == 1)
+
+        // Paid purchase unlocks and dismisses when requested.
+        let paid = EntitlementSnapshot(isPro: true, hasPermanentLicense: true)
+        controller.applyPurchasedSnapshot(paid, dismissIfUnlocked: true)
+        #expect(controller.snapshot == paid)
+        #expect(controller.isPresented == false)
+        #expect(observed.count == 2)
+        #expect(observed[1].0 == reverseTrial)
+        #expect(observed[1].1 == paid)
+
+        // Removed observer receives no further callbacks.
+        controller.removeSnapshotObserver(observerID)
+        controller.request(reason: "settings")
+        controller.applyPurchasedSnapshot(paid, dismissIfUnlocked: false)
+        #expect(controller.isPresented == true)
+        #expect(observed.count == 2)
+    }
 }
 
 private actor AsyncGate {
