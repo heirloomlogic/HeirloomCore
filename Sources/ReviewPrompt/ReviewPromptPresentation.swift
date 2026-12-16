@@ -16,13 +16,21 @@ extension ReviewPromptController {
     /// satisfied, waiting across transient `.inactive` sheet transitions until
     /// the scene settles in `.foregroundActive`.
     ///
-    /// - Parameter scene: Active `UIWindowScene` where the prompt should appear.
+    /// - Parameters:
+    ///   - scene: Active `UIWindowScene` where the prompt should appear.
+    ///   - canPresent: Optional readiness check evaluated before waiting and
+    ///     again after ``ReviewPromptConfiguration/presentationDelay``. A
+    ///     `false` result cancels the prompt without recording it.
     /// - Returns: `true` if StoreKit's `AppStore.requestReview(in:)` was invoked.
     @discardableResult
-    public func requestReviewIfEligible(in scene: UIWindowScene) async -> Bool {
+    public func requestReviewIfEligible(
+        in scene: UIWindowScene,
+        canPresent: (@MainActor () -> Bool)? = nil
+    ) async -> Bool {
         await presentPendingPromptWhenActive(
             currentPhase: { Self.scenePhase(for: scene.activationState) },
             waitForActivation: { await Self.waitForSceneActivation(scene: scene) },
+            canPresent: canPresent,
             requestReview: { AppStore.requestReview(in: scene) }
         )
     }
@@ -56,6 +64,16 @@ extension ReviewPromptController {
                 box.waiter = waiter
                 if Task.isCancelled {
                     waiter.cancel()
+                    return
+                }
+                // The scene may have changed state before the observers were added.
+                switch Self.scenePhase(for: scene.activationState) {
+                case .active:
+                    waiter.complete(true)
+                case .background:
+                    waiter.complete(false)
+                case .inactive:
+                    break
                 }
             }
         } onCancel: {
@@ -119,6 +137,10 @@ private final class SceneActivationWaiter: NSObject {
         finish(with: false)
     }
 
+    func complete(_ value: Bool) {
+        finish(with: value)
+    }
+
     @objc private func didActivate(_ notification: Notification) {
         _ = notification
         finish(with: true)
@@ -147,15 +169,42 @@ extension ReviewPromptController {
     /// Requests an App Store review in `viewController` if all throttling
     /// conditions are satisfied, honoring the configured settle delay.
     ///
-    /// - Parameter viewController: Hosting `NSViewController` for the prompt.
+    /// The prompt is presented only while the app is active and the view
+    /// controller's window is visible. A closed, hidden, or unattached window
+    /// cancels the prompt, and so does an inactive app; nothing is recorded
+    /// in either case, so the prompt can be requested again later.
+    ///
+    /// - Parameters:
+    ///   - viewController: Hosting `NSViewController` for the prompt.
+    ///   - canPresent: Optional readiness check evaluated before the settle
+    ///     delay and again after it. A `false` result cancels the prompt
+    ///     without recording it.
     /// - Returns: `true` if StoreKit's `AppStore.requestReview(in:)` was invoked.
     @discardableResult
-    public func requestReviewIfEligible(in viewController: NSViewController) async -> Bool {
+    public func requestReviewIfEligible(
+        in viewController: NSViewController,
+        canPresent: (@MainActor () -> Bool)? = nil
+    ) async -> Bool {
         await presentPendingPromptWhenActive(
-            currentPhase: { .active },
-            waitForActivation: { true },
+            currentPhase: {
+                Self.macScenePhase(isWindowVisible: viewController.viewIfLoaded?.window?.isVisible) {
+                    NSApplication.shared.isActive
+                }
+            },
+            waitForActivation: { false },
+            canPresent: canPresent,
             requestReview: { AppStore.requestReview(in: viewController) }
         )
+    }
+
+    /// Maps window visibility (`nil` when there is no window) and app activity
+    /// to a scene phase. `isAppActive` is only evaluated for a visible window.
+    static func macScenePhase(
+        isWindowVisible: Bool?,
+        isAppActive: () -> Bool
+    ) -> ReviewScenePhase {
+        guard isWindowVisible == true else { return .background }
+        return isAppActive() ? .active : .inactive
     }
 }
 #endif

@@ -34,6 +34,17 @@ public final class ReviewPromptController {
     public private(set) var pendingPromptID: UUID?
     /// `true` when prompting has been suppressed for the current session.
     public private(set) var isSuppressedForSession = false
+    /// When `false`, ``eligibility()`` returns ``ReviewPromptEligibility/disabled``
+    /// and no prompt is queued or presented. Launches, active days, and events
+    /// are still recorded. Unlike ``suppressForSession()``, this survives
+    /// ``reset()``. Setting it to `false` cancels a queued prompt.
+    public var isEnabled: Bool {
+        didSet {
+            if !isEnabled {
+                pendingPromptID = nil
+            }
+        }
+    }
 
     /// `true` when a review prompt has been queued via ``requestReviewIfEligible()``
     /// and is awaiting scene settlement.
@@ -72,6 +83,7 @@ public final class ReviewPromptController {
     ///   - storageKey: Storage key used inside `store`.
     ///   - appVersion: Closure returning the current marketing version string.
     ///   - now: Clock source used for cooldowns and recorded timestamps.
+    ///   - isEnabled: Initial value of ``isEnabled``.
     public convenience init(
         store: any KeyValueStore,
         configuration: ReviewPromptConfiguration = .default,
@@ -79,7 +91,8 @@ public final class ReviewPromptController {
         appVersion: @escaping @MainActor () -> String = {
             Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
         },
-        now: @escaping @Sendable () -> Date = { Date() }
+        now: @escaping @Sendable () -> Date = { Date() },
+        isEnabled: Bool = true
     ) {
         self.init(
             store: store,
@@ -87,12 +100,28 @@ public final class ReviewPromptController {
             storageKey: storageKey,
             appVersion: appVersion,
             now: now,
+            isEnabled: isEnabled,
             isSupported: Self.isSupported,
             sleep: { try await Task.sleep(for: $0) }
         )
     }
 
-    internal init(
+    /// Creates a review-prompt controller with an explicit platform-support
+    /// flag and settle-delay sleeper, for deterministic tests on any platform.
+    ///
+    /// Pair it with ``presentPendingPrompt(canPresent:requestReview:)`` to
+    /// check prompt consumption and persistence without StoreKit UI.
+    ///
+    /// - Parameters:
+    ///   - store: Key-value store persisting ``ReviewPromptHistory``.
+    ///   - configuration: Throttling thresholds (defaults to ``ReviewPromptConfiguration/default``).
+    ///   - storageKey: Storage key used inside `store`.
+    ///   - appVersion: Closure returning the current marketing version string.
+    ///   - now: Clock source used for cooldowns and recorded timestamps.
+    ///   - isEnabled: Initial value of ``isEnabled``.
+    ///   - isSupported: Whether review requests are treated as supported.
+    ///   - sleep: Sleeper used for ``ReviewPromptConfiguration/presentationDelay``.
+    public init(
         store: any KeyValueStore,
         configuration: ReviewPromptConfiguration = .default,
         storageKey: KVKey<ReviewPromptHistory> = .reviewPromptHistory,
@@ -100,6 +129,7 @@ public final class ReviewPromptController {
             Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
         },
         now: @escaping @Sendable () -> Date = { Date() },
+        isEnabled: Bool = true,
         isSupported: Bool,
         sleep: @escaping @Sendable (Duration) async throws -> Void = {
             try await Task.sleep(for: $0)
@@ -110,6 +140,7 @@ public final class ReviewPromptController {
         self.storageKey = storageKey
         self.appVersion = appVersion
         self.now = now
+        self.isEnabled = isEnabled
         self.platformSupported = isSupported
         self.sleep = sleep
         self.history = ReviewPromptHistory()
@@ -127,6 +158,35 @@ public final class ReviewPromptController {
             history.firstLaunchAt = now()
         }
         persistHistory()
+    }
+
+    /// Records activity on the current local calendar day so
+    /// ``ReviewPromptConfiguration/minimumActiveDays`` can count distinct days
+    /// of use in long-running apps. Call it on launch and whenever the app
+    /// becomes active; repeat calls on the same day do not write to the store.
+    ///
+    /// Does nothing while the store is unreadable or a reset is still pending.
+    /// A failed write leaves the day unrecorded so a later call retries it.
+    ///
+    /// - Parameter timeZone: Time zone defining the calendar day.
+    /// - Returns: `true` only when a new day was recorded and persisted.
+    @discardableResult
+    public func recordActiveDay(in timeZone: TimeZone = .current) -> Bool {
+        reconcileStoreState()
+        guard !isStoreUnreadable, !hasPendingReset else { return false }
+        var updated = history
+        guard updated.recordActiveDay(ReviewPromptHistory.dayStamp(for: now(), in: timeZone)) else {
+            return false
+        }
+        guard store.setValue(updated, for: storageKey) else {
+            if case .unreadable = store.lookup(storageKey) {
+                isStoreUnreadable = true
+            }
+            return false
+        }
+        history = updated
+        clearPendingCooldowns()
+        return true
     }
 
     /// Records `count` positive engagement events and optionally queues a
@@ -190,6 +250,7 @@ public final class ReviewPromptController {
     /// cooldown rules currently permit requesting a review.
     public func eligibility() -> ReviewPromptEligibility {
         guard platformSupported else { return .unsupportedPlatform }
+        guard isEnabled else { return .disabled }
         reconcileStoreState()
         guard !isStoreUnreadable, !hasPendingReset else { return .storeUnreadable }
         guard !isSuppressedForSession else { return .suppressedForSession }
@@ -217,6 +278,7 @@ public final class ReviewPromptController {
     }
 
     /// Resets persisted history and in-memory session/pending state.
+    /// ``isEnabled`` is left unchanged.
     public func reset() {
         pendingPromptID = nil
         isSuppressedForSession = false
@@ -229,6 +291,36 @@ public final class ReviewPromptController {
             hasPendingReset = true
             isStoreUnreadable = true
         }
+    }
+
+    // MARK: - Presentation
+
+    /// Presents the queued prompt immediately: re-checks eligibility and
+    /// `canPresent`, records the prompt date in the store, then calls
+    /// `requestReview`.
+    ///
+    /// Use it from tests (with the `isSupported:sleep:` initializer) or from
+    /// custom presentation code that has already waited for a settled, active
+    /// scene. If `canPresent` returns `false`, the queued prompt is cancelled
+    /// and nothing is recorded.
+    ///
+    /// - Parameters:
+    ///   - canPresent: Optional readiness check, such as "no modal is showing".
+    ///   - requestReview: Action that asks StoreKit for a review.
+    /// - Returns: `true` if the prompt was recorded and `requestReview` was called.
+    @discardableResult
+    public func presentPendingPrompt(
+        canPresent: (@MainActor () -> Bool)? = nil,
+        requestReview: @MainActor () -> Void
+    ) -> Bool {
+        guard let promptID = pendingPromptID else { return false }
+        guard canPresent?() ?? true else {
+            clearPendingPromptIfMatching(promptID)
+            return false
+        }
+        guard consumePendingPrompt(id: promptID) else { return false }
+        requestReview()
+        return true
     }
 
     // MARK: - Internal Presentation Coordination
@@ -261,12 +353,45 @@ public final class ReviewPromptController {
         return true
     }
 
+    /// Waits out ``ReviewPromptConfiguration/presentationDelay`` for the prompt
+    /// `promptID`, then presents it if the scene is still active and
+    /// `canPresent` still allows it. `canPresent` is checked before and after
+    /// the delay; a `false` result cancels the prompt without recording it.
+    func presentScheduledPrompt(
+        id promptID: UUID,
+        phaseAfterDelay: @MainActor () -> ReviewScenePhase,
+        canPresent: (@MainActor () -> Bool)?,
+        requestReview: @MainActor () -> Void
+    ) async -> Bool {
+        guard pendingPromptID == promptID else { return false }
+        guard canPresent?() ?? true else {
+            clearPendingPromptIfMatching(promptID)
+            return false
+        }
+        if configuration.presentationDelay > .zero {
+            do {
+                try await sleep(configuration.presentationDelay)
+            } catch {
+                return false
+            }
+        }
+        guard !Task.isCancelled, pendingPromptID == promptID, phaseAfterDelay() == .active else {
+            return false
+        }
+        return presentPendingPrompt(canPresent: canPresent, requestReview: requestReview)
+    }
+
     func presentPendingPromptWhenActive(
         currentPhase: @MainActor () -> ReviewScenePhase,
         waitForActivation: @MainActor () async -> Bool,
+        canPresent: (@MainActor () -> Bool)? = nil,
         requestReview: @MainActor () -> Void
     ) async -> Bool {
         guard requestReviewIfEligible(), let promptID = pendingPromptID else {
+            return false
+        }
+        guard canPresent?() ?? true else {
+            clearPendingPromptIfMatching(promptID)
             return false
         }
 
@@ -307,11 +432,7 @@ public final class ReviewPromptController {
                     // Scene dipped into `.inactive` (e.g. sheet transition) during settle delay.
                     continue
                 case .active:
-                    guard consumePendingPrompt(id: promptID) else {
-                        return false
-                    }
-                    requestReview()
-                    return true
+                    return presentPendingPrompt(canPresent: canPresent, requestReview: requestReview)
                 }
             }
         }

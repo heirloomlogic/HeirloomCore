@@ -121,5 +121,30 @@ struct MainActorConsumerTests {
         reviewPrompt.recordLaunch()
         let queued = reviewPrompt.recordPositiveEvent(requestReviewIfEligible: true)
         #expect(queued == ReviewPromptController.isSupported)
+
+        let testablePrompt = ReviewPromptController(
+            store: InMemoryKeyValueStore(),
+            configuration: ReviewPromptConfiguration(
+                minimumLaunchCount: 0,
+                minimumActiveDays: 2,
+                minimumPositiveEvents: 1,
+                minimumTimeSinceFirstLaunch: .zero,
+                presentationDelay: .zero
+            ),
+            appVersion: { "1.0.0" },
+            isSupported: true,
+            sleep: { _ in }
+        )
+        #expect(testablePrompt.recordActiveDay() == true)
+        #expect(testablePrompt.recordActiveDay() == false)
+        testablePrompt.recordPositiveEvent()
+        #expect(testablePrompt.eligibility() == .insufficientActiveDays(current: 1, required: 2))
+        testablePrompt.isEnabled = false
+        #expect(testablePrompt.eligibility() == .disabled)
+        #expect(testablePrompt.presentPendingPrompt { Issue.record("Disabled prompt presented") } == false)
+        #expect(
+            ReviewPromptURL.writeReviewURL(appID: "id1234567890")?.absoluteString
+                == "https://apps.apple.com/app/id1234567890?action=write-review"
+        )
     }
 }

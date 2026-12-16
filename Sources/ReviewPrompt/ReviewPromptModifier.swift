@@ -36,25 +36,38 @@ extension View {
     /// dismissing a modal sheet) and automatically cancels if the scene moves
     /// to `.background`. Safe no-op on tvOS and watchOS.
     ///
-    /// - Parameter controller: Shared ``ReviewPromptController``.
+    /// `canPresent` is checked when a prompt is scheduled and again after
+    /// ``ReviewPromptConfiguration/presentationDelay``, right before the prompt
+    /// is recorded. Return `false` while a sheet, popover, or error is showing,
+    /// or while an AppKit-hosted window is hidden; the queued prompt is then
+    /// cancelled without recording a prompt date or using annual quota.
+    ///
+    /// - Parameters:
+    ///   - controller: Shared ``ReviewPromptController``.
+    ///   - canPresent: Optional readiness check evaluated on the main actor.
     /// - Returns: A view wired to present StoreKit review prompts.
-    public func reviewPrompt(controller: ReviewPromptController) -> some View {
-        modifier(ReviewPromptModifier(controller: controller))
+    public func reviewPrompt(
+        controller: ReviewPromptController,
+        canPresent: (@MainActor () -> Bool)? = nil
+    ) -> some View {
+        modifier(ReviewPromptModifier(controller: controller, canPresent: canPresent))
             .environment(\.reviewPromptController, controller)
     }
 }
 
 private struct ReviewPromptModifier: ViewModifier {
     let controller: ReviewPromptController
+    let canPresent: (@MainActor () -> Bool)?
 
     #if canImport(StoreKit) && (os(iOS) || os(macOS) || os(visionOS))
     @Environment(\.requestReview) private var requestReview
     @Environment(\.scenePhase) private var scenePhase
-    @SwiftUI.State private var livePhase = ScenePhaseBox()
+    @SwiftUI.State private var liveState = ReviewPresentationStateBox()
 
     private let gate = ReviewPresentationGate()
 
     func body(content: Content) -> some View {
+        let _ = liveState.updateCanPresent(canPresent)
         let currentPhase = ReviewScenePhase(scenePhase)
         let taskID = ReviewPresentationTaskID(
             controllerID: controller.instanceID,
@@ -65,7 +78,7 @@ private struct ReviewPromptModifier: ViewModifier {
         content
             .onChange(of: scenePhase, initial: true) { _, newPhase in
                 let mapped = ReviewScenePhase(newPhase)
-                livePhase.update(mapped)
+                liveState.updatePhase(mapped)
                 if gate.shouldCancelPendingPrompt(on: mapped) {
                     controller.cancelPendingPrompt()
                 }
@@ -80,22 +93,14 @@ private struct ReviewPromptModifier: ViewModifier {
                     return
                 }
                 guard let promptID = controller.pendingPromptID else { return }
-                let delay = controller.configuration.presentationDelay
-                if delay > .zero {
-                    do {
-                        try await Task.sleep(for: delay)
-                    } catch {
-                        return
-                    }
-                }
-                let phaseAfterDelay = livePhase.currentOrFallback(currentPhase)
-                guard !Task.isCancelled,
-                    phaseAfterDelay == .active,
-                    controller.consumePendingPrompt(id: promptID)
-                else {
-                    return
-                }
-                requestReview()
+                let liveState = self.liveState
+                let requestReview = self.requestReview
+                _ = await controller.presentScheduledPrompt(
+                    id: promptID,
+                    phaseAfterDelay: { liveState.currentPhaseOrFallback(currentPhase) },
+                    canPresent: { liveState.evaluateCanPresent() },
+                    requestReview: { requestReview() }
+                )
             }
     }
     #else
@@ -106,15 +111,24 @@ private struct ReviewPromptModifier: ViewModifier {
 }
 
 @MainActor
-private final class ScenePhaseBox {
+private final class ReviewPresentationStateBox {
     private var observedPhase: ReviewScenePhase?
+    private var canPresent: (@MainActor () -> Bool)?
 
-    func update(_ phase: ReviewScenePhase) {
+    func updatePhase(_ phase: ReviewScenePhase) {
         observedPhase = phase
     }
 
-    func currentOrFallback(_ fallback: ReviewScenePhase) -> ReviewScenePhase {
+    func currentPhaseOrFallback(_ fallback: ReviewScenePhase) -> ReviewScenePhase {
         observedPhase ?? fallback
+    }
+
+    func updateCanPresent(_ canPresent: (@MainActor () -> Bool)?) {
+        self.canPresent = canPresent
+    }
+
+    func evaluateCanPresent() -> Bool {
+        canPresent?() ?? true
     }
 }
 
