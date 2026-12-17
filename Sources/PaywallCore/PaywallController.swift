@@ -78,7 +78,7 @@ public final class PaywallController {
     /// operation is active on this controller.
     public private(set) var isBusy = false
     /// `true` while a restore operation is still in flight on this controller.
-    package private(set) var isRestoring = false
+    public private(set) var isRestoring = false
     /// `true` after an external redemption flow (such as a pre-filled App Store
     /// redemption URL) has opened and is awaiting a foreground entitlement
     /// refresh.
@@ -245,7 +245,11 @@ public final class PaywallController {
 
     /// Requests a live entitlement refresh, cancelling any earlier in-flight
     /// refresh without disturbing an active restore or newer live stream update.
+    ///
+    /// Returns without clearing ``error`` or querying `service` when the current
+    /// task is already cancelled.
     public func refresh() async {
+        guard !Task.isCancelled else { return }
         error = nil
         let generation = requests.beginRead()
         syncRequestFlags()
@@ -260,20 +264,33 @@ public final class PaywallController {
 
     /// Restores previously completed purchases through `service`.
     ///
-    /// Returns without starting a restore while an in-app purchase or
-    /// offer-code redemption is active.
+    /// Returns without clearing ``error`` or starting a restore when the
+    /// current task is cancelled or while another restore, an in-app purchase,
+    /// or an offer-code redemption is active.
     public func restore() async {
-        guard !isPurchasing, !isRedeemingCode else { return }
-        error = nil
-        let generation = requests.beginRestore()
-        syncRequestFlags()
-        let service = self.service
-        let operationTask = Task {
-            try await service.restorePurchases()
+        guard let generation = beginRestoreIfAllowed() else { return }
+        await completeRestore(generation: generation)
+    }
+
+    /// Synchronously claims restore busy state and launches a restore task,
+    /// closing the single-turn `MainActor` window before an `async`
+    /// ``restore()`` task begins executing.
+    ///
+    /// Sets ``isRestoring``, ``isLoading``, and ``isBusy`` to `true` and clears
+    /// ``error`` before returning the launched `Task`. Returns `nil` without
+    /// clearing ``error`` or starting a restore when the current task is
+    /// cancelled or while another restore, an in-app purchase, or an offer-code
+    /// redemption is active.
+    ///
+    /// - Returns: The launched restore task, or `nil` when rejected by
+    ///   cancellation or busy-state mutual exclusion.
+    @discardableResult
+    public func startRestore() -> Task<Void, Never>? {
+        guard let generation = beginRestoreIfAllowed() else { return nil }
+        return Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.completeRestore(generation: generation)
         }
-        tasks.setRestoreTask(operationTask, generation: generation)
-        await runTrackedOperation(generation: generation, operationTask: operationTask)
-        tasks.clearRestoreTask(matching: generation)
     }
 
     /// Requests presentation of the paywall UI for `reason`.
@@ -311,10 +328,11 @@ public final class PaywallController {
     ///   - appID: Optional numeric App Store Connect Apple ID.
     ///   - code: Optional offer code to pre-fill.
     /// - Returns: `true` if the redemption URL opened and external redemption
-    ///   refresh was armed; `false` otherwise.
+    ///   refresh was armed; `false` if cancelled, blocked by an active purchase
+    ///   or restore, unsupported, or opening failed.
     @discardableResult
     public func openRedeemCode(appID: String? = nil, code: String? = nil) async -> Bool {
-        guard !Task.isCancelled, !isPurchasing else { return false }
+        guard !Task.isCancelled, !isPurchasing, !isRestoring else { return false }
         let url = RedeemCodeURL.url(appID: appID, code: code)
         if !hasCustomURLOpener, !Self.isRedeemCodeSupported {
             paywallControllerLogger.notice("Offer code redemption is unavailable on this platform.")
@@ -453,7 +471,7 @@ public final class PaywallController {
         isCancellation: (any Error) -> Bool = { $0 is CancellationError },
         _ present: @MainActor () async throws -> OfferCodePresentationResult
     ) async -> RedeemCodeOutcome {
-        guard !Task.isCancelled, !isPurchasing else { return .cancelled }
+        guard !Task.isCancelled, !isPurchasing, !isRestoring else { return .cancelled }
         let token = beginRedeemingCode()
         defer { endRedeemingCode(token) }
 
@@ -514,6 +532,29 @@ public final class PaywallController {
     }
 
     // MARK: - Internals
+
+    private func beginRestoreIfAllowed() -> UUID? {
+        guard !Task.isCancelled, !isPurchasing, !isRedeemingCode, !isRestoring else { return nil }
+        error = nil
+        let generation = requests.beginRestore()
+        syncRequestFlags()
+        return generation
+    }
+
+    private func completeRestore(generation: UUID) async {
+        guard requests.isLive(generation) else { return }
+        guard !Task.isCancelled else {
+            handleCancellation(for: generation)
+            return
+        }
+        let service = self.service
+        let operationTask = Task {
+            try await service.restorePurchases()
+        }
+        tasks.setRestoreTask(operationTask, generation: generation)
+        await runTrackedOperation(generation: generation, operationTask: operationTask)
+        tasks.clearRestoreTask(matching: generation)
+    }
 
     private func runTrackedOperation(
         generation: UUID,

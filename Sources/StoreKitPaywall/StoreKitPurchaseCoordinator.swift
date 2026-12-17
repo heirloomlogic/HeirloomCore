@@ -95,7 +95,7 @@ public final class StoreKitPurchaseCoordinator {
     private let loadProductHandler: (@Sendable (String) async throws -> StoreKitProduct)?
     private let purchaseHandler: (@Sendable (String) async throws -> StoreKitPurchaseResult)?
     #if canImport(UIKit) && !os(watchOS)
-    private let purchaseInSceneHandler: (@MainActor (String, UIScene) async throws -> StoreKitPurchaseResult)?
+    private let purchaseInSceneHandler: (@MainActor @Sendable (String, UIScene) async throws -> StoreKitPurchaseResult)?
     #endif
 
     private let taskRegistry = PurchaseCoordinatorTaskRegistry()
@@ -144,7 +144,7 @@ public final class StoreKitPurchaseCoordinator {
         }
         #endif
         #if canImport(UIKit) && !os(watchOS)
-        let purchaseInScene: (@MainActor (String, UIScene) async throws -> StoreKitPurchaseResult)? = {
+        let purchaseInScene: (@MainActor @Sendable (String, UIScene) async throws -> StoreKitPurchaseResult)? = {
             productID, scene in
             try await service.purchase(productID, confirmIn: scene)
         }
@@ -216,7 +216,7 @@ public final class StoreKitPurchaseCoordinator {
         loadProductsHandler: @escaping @Sendable () async throws -> [StoreKitProduct],
         loadProductHandler: (@Sendable (String) async throws -> StoreKitProduct)?,
         purchaseHandler: (@Sendable (String) async throws -> StoreKitPurchaseResult)?,
-        purchaseInSceneHandler: (@MainActor (String, UIScene) async throws -> StoreKitPurchaseResult)?
+        purchaseInSceneHandler: (@MainActor @Sendable (String, UIScene) async throws -> StoreKitPurchaseResult)?
     ) {
         self.controller = controller
         self.dismissPaywallOnUnlock = dismissPaywallOnUnlock
@@ -431,6 +431,46 @@ public final class StoreKitPurchaseCoordinator {
         await purchase(product.id)
     }
 
+    /// Synchronously claims single-flight purchase busy state and launches a
+    /// purchase task for `productID`, closing the single-turn `MainActor` window
+    /// before an `async` ``purchase(_:)`` task begins executing.
+    ///
+    /// Sets ``isPurchasing``, ``purchasingProductID``, ``isBusy``,
+    /// ``PaywallCore/PaywallController/isPurchasing``, and
+    /// ``PaywallCore/PaywallController/isBusy`` synchronously and clears
+    /// ``notice`` before returning the launched `Task`. Returns `nil`
+    /// immediately without starting a purchase when the current task is
+    /// cancelled or another purchase, offer-code redemption, or restore is
+    /// already active on ``controller``.
+    ///
+    /// - Parameter productID: Configured StoreKit product identifier to buy.
+    /// - Returns: The launched purchase task, or `nil` when rejected by
+    ///   cancellation, busy-state mutual exclusion, or unavailable handler.
+    @available(visionOS, unavailable, message: "Use startPurchase(_:confirmIn:) on visionOS.")
+    @discardableResult
+    public func startPurchase(_ productID: String) -> Task<StoreKitPurchaseResult?, Never>? {
+        #if os(visionOS)
+        fatalError("Use startPurchase(_:confirmIn:) on visionOS.")
+        #else
+        guard let purchaseHandler else { return nil }
+        return launchPurchase(productID: productID) {
+            try await purchaseHandler(productID)
+        }
+        #endif
+    }
+
+    /// Synchronously claims single-flight purchase busy state and launches a
+    /// purchase task for a previously loaded ``StoreKitProduct``.
+    ///
+    /// - Parameter product: Loaded product metadata to purchase.
+    /// - Returns: The launched purchase task, or `nil` when rejected by
+    ///   cancellation, busy-state mutual exclusion, or unavailable handler.
+    @available(visionOS, unavailable, message: "Use startPurchase(_:confirmIn:) on visionOS.")
+    @discardableResult
+    public func startPurchase(_ product: StoreKitProduct) -> Task<StoreKitPurchaseResult?, Never>? {
+        startPurchase(product.id)
+    }
+
     #if canImport(UIKit) && !os(watchOS)
     /// Runs a single-flight StoreKit purchase for `productID` confirmed in
     /// `scene`, coordinating busy state, notices, and entitlement updates with
@@ -446,15 +486,8 @@ public final class StoreKitPurchaseCoordinator {
         _ productID: String,
         confirmIn scene: UIScene
     ) async -> StoreKitPurchaseResult? {
-        if let purchaseInSceneHandler {
-            return await performPurchase(productID: productID) {
-                try await purchaseInSceneHandler(productID, scene)
-            }
-        }
-        guard let purchaseHandler else { return nil }
-        return await performPurchase(productID: productID) {
-            try await purchaseHandler(productID)
-        }
+        guard let execute = scenePurchaseExecutor(productID: productID, confirmIn: scene) else { return nil }
+        return await performPurchase(productID: productID, execute: execute)
     }
 
     /// Runs a single-flight StoreKit purchase for a previously loaded
@@ -472,9 +505,58 @@ public final class StoreKitPurchaseCoordinator {
     ) async -> StoreKitPurchaseResult? {
         await purchase(product.id, confirmIn: scene)
     }
+
+    /// Synchronously claims single-flight purchase busy state and launches a
+    /// purchase task for `productID` confirmed in `scene`, closing the
+    /// single-turn `MainActor` window before an `async`
+    /// ``purchase(_:confirmIn:)`` task begins executing.
+    ///
+    /// - Parameters:
+    ///   - productID: Configured StoreKit product identifier to buy.
+    ///   - scene: Active `UIScene` confirming the StoreKit purchase sheet.
+    /// - Returns: The launched purchase task, or `nil` when rejected by
+    ///   cancellation, busy-state mutual exclusion, or unavailable handler.
+    @discardableResult
+    public func startPurchase(
+        _ productID: String,
+        confirmIn scene: UIScene
+    ) -> Task<StoreKitPurchaseResult?, Never>? {
+        guard let execute = scenePurchaseExecutor(productID: productID, confirmIn: scene) else { return nil }
+        return launchPurchase(productID: productID, execute: execute)
+    }
+
+    /// Synchronously claims single-flight purchase busy state and launches a
+    /// purchase task for a previously loaded ``StoreKitProduct`` confirmed in
+    /// `scene`.
+    ///
+    /// - Parameters:
+    ///   - product: Loaded product metadata to purchase.
+    ///   - scene: Active `UIScene` confirming the StoreKit purchase sheet.
+    /// - Returns: The launched purchase task, or `nil` when rejected by
+    ///   cancellation, busy-state mutual exclusion, or unavailable handler.
+    @discardableResult
+    public func startPurchase(
+        _ product: StoreKitProduct,
+        confirmIn scene: UIScene
+    ) -> Task<StoreKitPurchaseResult?, Never>? {
+        startPurchase(product.id, confirmIn: scene)
+    }
     #endif
 
     // MARK: - Internals
+
+    #if canImport(UIKit) && !os(watchOS)
+    private func scenePurchaseExecutor(
+        productID: String,
+        confirmIn scene: UIScene
+    ) -> (@MainActor @Sendable () async throws -> StoreKitPurchaseResult)? {
+        if let purchaseInSceneHandler {
+            return { try await purchaseInSceneHandler(productID, scene) }
+        }
+        guard let purchaseHandler else { return nil }
+        return { try await purchaseHandler(productID) }
+    }
+    #endif
 
     private func registerSnapshotObserver() {
         controller.addSnapshotObserver(id: snapshotObserverID) { [weak self] previous, current in
@@ -662,25 +744,58 @@ public final class StoreKitPurchaseCoordinator {
         }
     }
 
-    private func performPurchase(
-        productID: String,
-        execute: @MainActor () async throws -> StoreKitPurchaseResult
-    ) async -> StoreKitPurchaseResult? {
+    private func beginPurchaseIfAllowed(productID: String) -> PurchaseToken? {
         guard !Task.isCancelled else { return nil }
         guard let token = controller.beginPurchasing() else {
             return nil
         }
-
         activePurchaseToken = token
         purchasingProductID = productID
         notice = nil
+        return token
+    }
 
+    private func performPurchase(
+        productID: String,
+        execute: @MainActor () async throws -> StoreKitPurchaseResult
+    ) async -> StoreKitPurchaseResult? {
+        guard let token = beginPurchaseIfAllowed(productID: productID) else {
+            return nil
+        }
+        return await completePurchase(token: token, execute: execute)
+    }
+
+    private func launchPurchase(
+        productID: String,
+        execute: @escaping @MainActor @Sendable () async throws -> StoreKitPurchaseResult
+    ) -> Task<StoreKitPurchaseResult?, Never>? {
+        guard let token = beginPurchaseIfAllowed(productID: productID) else {
+            return nil
+        }
+        let controller = self.controller
+        return Task { @MainActor [weak self, weak controller] in
+            guard let self else {
+                _ = controller?.endPurchasing(token)
+                return nil
+            }
+            return await self.completePurchase(token: token, execute: execute)
+        }
+    }
+
+    private func completePurchase(
+        token: PurchaseToken,
+        execute: @MainActor () async throws -> StoreKitPurchaseResult
+    ) async -> StoreKitPurchaseResult? {
         defer {
             _ = controller.endPurchasing(token)
             if activePurchaseToken == token {
                 activePurchaseToken = nil
                 purchasingProductID = nil
             }
+        }
+
+        guard controller.isActivePurchase(token), !Task.isCancelled else {
+            return nil
         }
 
         do {
