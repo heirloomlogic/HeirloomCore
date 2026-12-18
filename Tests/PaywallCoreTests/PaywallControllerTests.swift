@@ -325,6 +325,250 @@ struct PaywallControllerTests {
         controller.stopObserving()
         continuation.finish()
     }
+
+    @Test("pre-cancelled restore and refresh preserve error and skip service calls")
+    func preCancelledRestoreAndRefreshPreserveError() async {
+        struct OfflineError: Error, LocalizedError {
+            var errorDescription: String? { "offline" }
+        }
+        let refreshCalls = Mutex(0)
+        let restoreCalls = Mutex(0)
+        let service = CallbackPaywallService(
+            onCustomerInfo: {
+                refreshCalls.withLock { $0 += 1 }
+                throw OfflineError()
+            },
+            onRestore: {
+                restoreCalls.withLock { $0 += 1 }
+                return EntitlementSnapshot(isPro: true)
+            }
+        )
+        let controller = PaywallController(service: service, openURL: { _ in })
+
+        await controller.refresh()
+        #expect(controller.error == "offline")
+        #expect(refreshCalls.withLock { $0 } == 1)
+
+        let cancelledRestoreTask = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            await controller.restore()
+        }
+        await cancelledRestoreTask.value
+        #expect(controller.error == "offline")
+        #expect(restoreCalls.withLock { $0 } == 0)
+        #expect(controller.isRestoring == false)
+        #expect(controller.isLoading == false)
+        #expect(controller.isBusy == false)
+
+        let cancelledRefreshTask = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            await controller.refresh()
+        }
+        await cancelledRefreshTask.value
+        #expect(controller.error == "offline")
+        #expect(refreshCalls.withLock { $0 } == 1)
+        #expect(controller.isLoading == false)
+        #expect(controller.isBusy == false)
+    }
+
+    @Test("active restore blocks duplicate restore and offer-code redemption including after stream clears isLoading")
+    func activeRestoreBlocksDuplicateRestoreAndOfferCodeRedemption() async throws {
+        struct RefreshFailedError: Error, LocalizedError {
+            var errorDescription: String? { "refresh-failed" }
+        }
+        let restoreGate = AsyncGate()
+        let restoreCalls = Mutex(0)
+        let openedURLs = Mutex<[URL]>([])
+        let streamHolder = Mutex<AsyncStream<EntitlementSnapshot>.Continuation?>(nil)
+        let service = CallbackStreamPaywallService(
+            onCustomerInfo: {
+                throw RefreshFailedError()
+            },
+            onRestore: {
+                restoreCalls.withLock { $0 += 1 }
+                await restoreGate.wait()
+                return EntitlementSnapshot(isPro: true)
+            },
+            makeStream: {
+                AsyncStream { continuation in
+                    streamHolder.withLock { $0 = continuation }
+                }
+            }
+        )
+        let controller = PaywallController(
+            service: service,
+            openURL: { url in
+                openedURLs.withLock { $0.append(url) }
+                return true
+            }
+        )
+        controller.startObserving()
+        for _ in 0..<50 where streamHolder.withLock({ $0 }) == nil {
+            await Task.yield()
+        }
+
+        let firstRestore = Task { await controller.restore() }
+        await restoreGate.waitUntilParked()
+        #expect(controller.isRestoring == true)
+        #expect(restoreCalls.withLock { $0 } == 1)
+
+        // Duplicate restore and redemption fail while isLoading and isRestoring are true.
+        await controller.refresh()
+        #expect(controller.error == "refresh-failed")
+
+        await controller.restore()
+        #expect(restoreCalls.withLock { $0 } == 1)
+        #expect(controller.error == "refresh-failed")
+
+        let blockedOpenWhileLoading = await controller.openRedeemCode(appID: "123", code: "PROMO")
+        #expect(blockedOpenWhileLoading == false)
+        #expect(openedURLs.withLock { $0 }.isEmpty)
+        #expect(controller.isRedeemingCode == false)
+        #expect(controller.isAwaitingExternalRedemption == false)
+
+        let blockedOutcomeWhileLoading = await controller.performOfferCodeRedemption {
+            Issue.record("Offer-code redemption must not present while restore is loading")
+            return .redeemed(productID: nil, finish: nil)
+        }
+        guard case .cancelled = blockedOutcomeWhileLoading else {
+            Issue.record("Expected .cancelled outcome while restore is in flight")
+            return
+        }
+
+        // Live stream update clears isLoading while restore remains suspended.
+        let continuation = try #require(streamHolder.withLock { $0 })
+        continuation.yield(EntitlementSnapshot(isPro: false, source: .live))
+        for _ in 0..<50 where controller.isLoading {
+            await Task.yield()
+        }
+        #expect(controller.isLoading == false)
+        #expect(controller.isRestoring == true)
+        #expect(controller.isBusy == true)
+
+        // Duplicate restore and offer-code redemption remain blocked while isRestoring is true.
+        await controller.refresh()
+        #expect(controller.error == "refresh-failed")
+        await controller.restore()
+        #expect(restoreCalls.withLock { $0 } == 1)
+        #expect(controller.error == "refresh-failed")
+
+        let blockedOpenPostStream = await controller.openRedeemCode(appID: "123", code: "PROMO")
+        #expect(blockedOpenPostStream == false)
+        #expect(openedURLs.withLock { $0 }.isEmpty)
+        #expect(controller.isRedeemingCode == false)
+        #expect(controller.isAwaitingExternalRedemption == false)
+
+        let blockedOutcomePostStream = await controller.performOfferCodeRedemption {
+            Issue.record("Offer-code redemption must not present while restore is still active")
+            return .redeemed(productID: nil, finish: nil)
+        }
+        guard case .cancelled = blockedOutcomePostStream else {
+            Issue.record("Expected .cancelled outcome while isRestoring is true")
+            return
+        }
+
+        // Once the outranked restore finishes, a subsequent restore runs and succeeds.
+        await restoreGate.release()
+        await firstRestore.value
+        #expect(controller.isRestoring == false)
+        #expect(controller.isBusy == false)
+        #expect(controller.isPro == false)
+
+        await controller.restore()
+        #expect(restoreCalls.withLock { $0 } == 2)
+        #expect(controller.isPro == true)
+
+        controller.stopObserving()
+        continuation.finish()
+    }
+
+    @Test("startRestore flips busy state synchronously, supports mutual exclusion, cancellation, and reset")
+    func startRestoreSynchronousSemantics() async throws {
+        struct OfflineError: Error, LocalizedError {
+            var errorDescription: String? { "offline" }
+        }
+        let restoreGate = AsyncGate()
+        let shouldFailRefresh = Mutex(true)
+        let restoreCalls = Mutex(0)
+        let service = CallbackPaywallService(
+            onCustomerInfo: {
+                if shouldFailRefresh.withLock({ $0 }) {
+                    throw OfflineError()
+                }
+                return .free
+            },
+            onRestore: {
+                restoreCalls.withLock { $0 += 1 }
+                await restoreGate.wait()
+                return EntitlementSnapshot(isPro: true, hasPermanentLicense: true)
+            }
+        )
+        let controller = PaywallController(service: service, openURL: { _ in })
+
+        await controller.refresh()
+        #expect(controller.error == "offline")
+
+        // 1. Pre-cancelled caller rejects synchronously without clearing error or setting flags.
+        let preCancelledResult = await Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return controller.startRestore()
+        }.value
+        #expect(preCancelledResult == nil)
+        #expect(controller.error == "offline")
+        #expect(controller.isRestoring == false)
+        #expect(restoreCalls.withLock { $0 } == 0)
+
+        // 2. startRestore flips flags synchronously and rejects same-turn duplicates and purchases.
+        let restoreTask = try #require(controller.startRestore())
+        #expect(controller.isRestoring == true)
+        #expect(controller.isLoading == true)
+        #expect(controller.isBusy == true)
+        #expect(controller.error == nil)
+        #expect(controller.startRestore() == nil)
+        #expect(controller.beginPurchasing() == nil)
+
+        await restoreGate.waitUntilParked()
+        await restoreGate.release()
+        await restoreTask.value
+        #expect(controller.isRestoring == false)
+        #expect(controller.isLoading == false)
+        #expect(controller.isBusy == false)
+        #expect(controller.hasPermanentLicense == true)
+        #expect(restoreCalls.withLock { $0 } == 1)
+
+        // 3. Cancelling the launched task before it starts skips service.restorePurchases() and clears flags.
+        let cancelledLaunch = try #require(controller.startRestore())
+        #expect(controller.isRestoring == true)
+        cancelledLaunch.cancel()
+        await cancelledLaunch.value
+        #expect(controller.isRestoring == false)
+        #expect(controller.isLoading == false)
+        #expect(controller.isBusy == false)
+        #expect(restoreCalls.withLock { $0 } == 1)
+
+        // 4. reset() before the launched task starts prevents stale execution against a newer restore.
+        let staleLaunch = try #require(controller.startRestore())
+        #expect(controller.isRestoring == true)
+        controller.reset()
+        #expect(controller.isRestoring == false)
+
+        let freshLaunch = try #require(controller.startRestore())
+        #expect(controller.isRestoring == true)
+        await staleLaunch.value
+        await freshLaunch.value
+        #expect(controller.isRestoring == false)
+        #expect(controller.hasPermanentLicense == true)
+        #expect(restoreCalls.withLock { $0 } == 2)
+    }
+}
+
+private struct CallbackStreamPaywallService: PaywallService {
+    let onCustomerInfo: @Sendable () async throws -> EntitlementSnapshot
+    let onRestore: @Sendable () async throws -> EntitlementSnapshot
+    let makeStream: @Sendable () -> AsyncStream<EntitlementSnapshot>
+    func customerInfo() async throws -> EntitlementSnapshot { try await onCustomerInfo() }
+    func customerInfoStream() -> AsyncStream<EntitlementSnapshot> { makeStream() }
+    func restorePurchases() async throws -> EntitlementSnapshot { try await onRestore() }
 }
 
 private struct StreamAndRestorePaywallService: PaywallService {

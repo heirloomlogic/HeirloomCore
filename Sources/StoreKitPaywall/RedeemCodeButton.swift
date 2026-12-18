@@ -12,8 +12,8 @@ public import SwiftUI
 
 /// Reusable button that presents offer-code redemption across iOS, iPadOS,
 /// Mac Catalyst, macOS, and visionOS, automatically disabling while `controller`
-/// is busy (`isLoading`, `isRedeemingCode`, or `isPurchasing`) and refreshing
-/// entitlements upon completion.
+/// is busy (`isLoading`, `isRestoring`, `isRedeemingCode`, or `isPurchasing`) and
+/// refreshing entitlements upon completion.
 ///
 /// Renders as an `EmptyView` on platforms where offer-code redemption is
 /// unavailable (such as tvOS and watchOS).

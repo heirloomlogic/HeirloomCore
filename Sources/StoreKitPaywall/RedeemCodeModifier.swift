@@ -163,12 +163,16 @@ enum RedeemCodeSheetCoordinator {
         )
     }
 
-    static func handlePurchasingChange(
-        isPurchasing: Bool,
+    static func isPresentationBlocked(for controller: PaywallController) -> Bool {
+        controller.isPurchasing || controller.isRestoring
+    }
+
+    static func handleBlockingStateChange(
+        isBlocked: Bool,
         isPresented: Binding<Bool>,
         onCompletion: (@MainActor (RedeemCodeOutcome) -> Void)?
     ) {
-        guard isPurchasing, isPresented.wrappedValue else { return }
+        guard isBlocked, isPresented.wrappedValue else { return }
         scheduleBlockedPresentationCancellation(
             isPresented: isPresented,
             onCompletion: onCompletion
@@ -295,7 +299,7 @@ enum RedeemCodeSheetCoordinator {
         Task { @MainActor in
             guard isPresented.wrappedValue else { return }
             isPresented.wrappedValue = false
-            guard !controller.isPurchasing else {
+            guard !isPresentationBlocked(for: controller) else {
                 onCompletion?(.cancelled)
                 return
             }
@@ -360,13 +364,14 @@ struct RedeemCodeSheetModifier: ViewModifier {
     func body(content: Content) -> some View {
         #if os(iOS) || os(macOS) || os(visionOS)
         let hasPrefilledCode = RedeemCodeURL.normalizedComponent(code) != nil
-        let isNativePresented = isPresented && !hasPrefilledCode && !controller.isPurchasing
+        let isBlocked = RedeemCodeSheetCoordinator.isPresentationBlocked(for: controller)
+        let isNativePresented = isPresented && !hasPrefilledCode && !isBlocked
         nativeOfferCodeSheet(
             for: content,
             binding: RedeemCodeSheetCoordinator.nativeSheetBinding(
                 isPresented: $isPresented,
                 code: code,
-                isBlocked: controller.isPurchasing
+                isBlocked: isBlocked
             )
         )
         .task(
@@ -376,7 +381,7 @@ struct RedeemCodeSheetModifier: ViewModifier {
             )
         ) {
             guard !Task.isCancelled else { return }
-            if isNativePresented {
+            if isNativePresented, !RedeemCodeSheetCoordinator.isPresentationBlocked(for: controller) {
                 let state = presentationState ?? RedemptionPresentationState()
                 if presentationState == nil {
                     presentationState = state
@@ -388,7 +393,7 @@ struct RedeemCodeSheetModifier: ViewModifier {
         }
         .onChange(of: isPresented, initial: true) { _, newValue in
             guard newValue else { return }
-            if controller.isPurchasing {
+            if RedeemCodeSheetCoordinator.isPresentationBlocked(for: controller) {
                 RedeemCodeSheetCoordinator.scheduleBlockedPresentationCancellation(
                     isPresented: $isPresented,
                     onCompletion: onCompletion
@@ -410,9 +415,9 @@ struct RedeemCodeSheetModifier: ViewModifier {
                 onCompletion: onCompletion
             )
         }
-        .onChange(of: controller.isPurchasing) { _, isPurchasing in
-            RedeemCodeSheetCoordinator.handlePurchasingChange(
-                isPurchasing: isPurchasing,
+        .onChange(of: isBlocked) { _, nowBlocked in
+            RedeemCodeSheetCoordinator.handleBlockingStateChange(
+                isBlocked: nowBlocked,
                 isPresented: $isPresented,
                 onCompletion: onCompletion
             )

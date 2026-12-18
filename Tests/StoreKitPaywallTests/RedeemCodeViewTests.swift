@@ -556,6 +556,34 @@ struct RedeemCodeViewTests {
         }
     }
 
+    @Test("macOS imperative presentOfferCodeRedeemSheet cancels without presenting while restore is active")
+    func macOSImperativePresentationBlockedWhileRestoring() async throws {
+        let restoreGate = ViewTestGate()
+        let service = GatedRestoreViewPaywallService(gate: restoreGate)
+        let controller = PaywallController(service: service, openURL: { _ in })
+        let viewController = NSViewController()
+
+        let restoreTask = try #require(controller.startRestore())
+        #expect(controller.isRestoring == true)
+
+        var presented = false
+        let outcome = await controller.presentOfferCodeRedeemSheet(
+            from: viewController,
+            presenter: { _ in
+                presented = true
+            }
+        )
+        #expect(presented == false)
+        guard case .cancelled = outcome else {
+            Issue.record("Expected .cancelled while restoring, got \(outcome)")
+            return
+        }
+
+        await restoreGate.release()
+        await restoreTask.value
+        #expect(controller.isRestoring == false)
+    }
+
     #if compiler(>=6.4)
     @available(macOS 27.0, *)
     @Test(
@@ -698,5 +726,15 @@ private struct CountingViewPaywallService: PaywallService {
     func customerInfo() async throws -> EntitlementSnapshot { try await onCustomerInfo() }
     func customerInfoStream() -> AsyncStream<EntitlementSnapshot> { AsyncStream { $0.finish() } }
     func restorePurchases() async throws -> EntitlementSnapshot { try await onCustomerInfo() }
+}
+
+private struct GatedRestoreViewPaywallService: PaywallService {
+    let gate: ViewTestGate
+    func customerInfo() async throws -> EntitlementSnapshot { .free }
+    func customerInfoStream() -> AsyncStream<EntitlementSnapshot> { AsyncStream { $0.finish() } }
+    func restorePurchases() async throws -> EntitlementSnapshot {
+        await gate.wait()
+        return EntitlementSnapshot(isPro: true)
+    }
 }
 #endif

@@ -78,6 +78,11 @@ struct MainActorConsumerTests {
         let paywall = PaywallController(service: paywallService, openURL: { _ in })
         await paywall.refresh()
         #expect(paywall.isPro == true)
+        #expect(paywall.isRestoring == false)
+        let restoreTask = paywall.startRestore()
+        #expect(paywall.isRestoring == true)
+        await restoreTask?.value
+        #expect(paywall.isRestoring == false)
         let mirror = EntitlementMirror(snapshot: paywall.snapshot)
         let now = Date(timeIntervalSince1970: 1_700_000_000)
         #expect(mirror == EntitlementMirror(isUnlocked: true, trialEndsAt: nil))
@@ -141,6 +146,11 @@ struct MainActorConsumerTests {
         let purchaseOutcome = await purchaseCoordinator.purchase(sampleProduct)
         #expect(purchaseOutcome == .purchased(EntitlementSnapshot(isPro: true, hasPermanentLicense: true)))
         #expect(purchaseController.isPaid == true)
+        let startedPurchase = purchaseCoordinator.startPurchase(sampleProduct.id)
+        #expect(purchaseCoordinator.isPurchasing == true)
+        let startedOutcome = await startedPurchase?.value
+        #expect(startedOutcome == .purchased(EntitlementSnapshot(isPro: true, hasPermanentLicense: true)))
+        #expect(purchaseCoordinator.isPurchasing == false)
         #endif
         let injectableCoordinator = StoreKitPurchaseCoordinator(
             controller: PaywallController(service: MockPaywallService(), openURL: { _ in }),

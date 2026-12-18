@@ -724,16 +724,16 @@ struct StoreKitPurchaseCoordinatorTests {
         // When isPurchasing transitions to true while isPresented is true, presentation cancels cleanly.
         presented = true
         var outcome: RedeemCodeOutcome?
-        RedeemCodeSheetCoordinator.handlePurchasingChange(
-            isPurchasing: false,
+        RedeemCodeSheetCoordinator.handleBlockingStateChange(
+            isBlocked: false,
             isPresented: binding,
             onCompletion: { outcome = $0 }
         )
         #expect(presented == true)
         #expect(outcome == nil)
 
-        RedeemCodeSheetCoordinator.handlePurchasingChange(
-            isPurchasing: true,
+        RedeemCodeSheetCoordinator.handleBlockingStateChange(
+            isBlocked: true,
             isPresented: binding,
             onCompletion: { outcome = $0 }
         )
@@ -745,6 +745,230 @@ struct StoreKitPurchaseCoordinatorTests {
             Issue.record("Expected .cancelled outcome when purchase starts while isPresented is true")
             return
         }
+    }
+
+    @Test("active restore blocks RedeemCodeSheetCoordinator even after live stream clears isLoading")
+    func restoreBlocksRedeemCodeSheetCoordinator() async throws {
+        let restoreGate = CoordinatorTestGate()
+        let streamHolder = Mutex<AsyncStream<EntitlementSnapshot>.Continuation?>(nil)
+        let service = CoordinatorStreamService(
+            onRestore: {
+                await restoreGate.wait()
+                return EntitlementSnapshot(isPro: true)
+            },
+            makeStream: {
+                AsyncStream { continuation in
+                    streamHolder.withLock { $0 = continuation }
+                }
+            }
+        )
+        let controller = PaywallController(service: service, openURL: { _ in true })
+        controller.startObserving()
+        for _ in 0..<50 where streamHolder.withLock({ $0 }) == nil {
+            await Task.yield()
+        }
+
+        let restoreTask = try #require(controller.startRestore())
+        #expect(RedeemCodeSheetCoordinator.isPresentationBlocked(for: controller) == true)
+        #expect(RedeemCodeButton<Text>.isDisabled(for: controller) == true)
+
+        await restoreGate.waitUntilParked()
+        let continuation = try #require(streamHolder.withLock { $0 })
+        continuation.yield(EntitlementSnapshot(isPro: false, source: .live))
+        for _ in 0..<50 where controller.isLoading {
+            await Task.yield()
+        }
+        #expect(controller.isLoading == false)
+        #expect(controller.isRestoring == true)
+        #expect(RedeemCodeSheetCoordinator.isPresentationBlocked(for: controller) == true)
+        #expect(RedeemCodeButton<Text>.isDisabled(for: controller) == true)
+
+        var presented = true
+        let binding = Binding(get: { presented }, set: { presented = $0 })
+        let blockedNative = RedeemCodeSheetCoordinator.nativeSheetBinding(
+            isPresented: binding,
+            code: nil,
+            isBlocked: RedeemCodeSheetCoordinator.isPresentationBlocked(for: controller)
+        )
+        #expect(blockedNative.wrappedValue == false)
+
+        var handoffOutcome: RedeemCodeOutcome?
+        RedeemCodeSheetCoordinator.scheduleExternalURLHandoff(
+            isPresented: binding,
+            controller: controller,
+            appID: "123",
+            code: "PROMO",
+            systemOpenURL: { _, completion in
+                Issue.record("External URL handoff must not run while restore is active")
+                completion(true)
+            },
+            onCompletion: { handoffOutcome = $0 }
+        )
+        for _ in 0..<50 where handoffOutcome == nil {
+            await Task.yield()
+        }
+        #expect(presented == false)
+        guard case .cancelled = handoffOutcome else {
+            Issue.record("Expected .cancelled outcome when external handoff blocked by restore")
+            return
+        }
+
+        presented = true
+        var transitionOutcome: RedeemCodeOutcome?
+        RedeemCodeSheetCoordinator.handleBlockingStateChange(
+            isBlocked: RedeemCodeSheetCoordinator.isPresentationBlocked(for: controller),
+            isPresented: binding,
+            onCompletion: { transitionOutcome = $0 }
+        )
+        for _ in 0..<50 where transitionOutcome == nil {
+            await Task.yield()
+        }
+        #expect(presented == false)
+        guard case .cancelled = transitionOutcome else {
+            Issue.record("Expected .cancelled outcome when blocking state activates while isPresented is true")
+            return
+        }
+
+        await restoreGate.release()
+        await restoreTask.value
+        #expect(RedeemCodeSheetCoordinator.isPresentationBlocked(for: controller) == false)
+        #expect(RedeemCodeButton<Text>.isDisabled(for: controller) == false)
+        controller.stopObserving()
+        continuation.finish()
+    }
+    #endif
+
+    @Test("startPurchase sets busy state synchronously, supports cancellation, reset, deinit, and mutual exclusion")
+    func startPurchaseSynchronousSemantics() async throws {
+        let purchaseGate = CoordinatorTestGate()
+        let restoreGate = CoordinatorTestGate()
+        let purchaseCalls = Mutex(0)
+        let service = CoordinatorStreamService(
+            onRestore: {
+                await restoreGate.wait()
+                return EntitlementSnapshot(isPro: true)
+            }
+        )
+        let controller = PaywallController(service: service, openURL: { _ in })
+        var coordinator: StoreKitPurchaseCoordinator? = StoreKitPurchaseCoordinator(
+            controller: controller,
+            loadProducts: { [lifetimeProduct, monthlyProduct] },
+            purchaseProduct: { _ in
+                purchaseCalls.withLock { $0 += 1 }
+                await purchaseGate.wait()
+                return .purchased(EntitlementSnapshot(isPro: true, hasPermanentLicense: true))
+            }
+        )
+        let activeCoordinator = try #require(coordinator)
+
+        // Seed a failure notice to confirm pre-cancelled startPurchase does not clear it.
+        activeCoordinator.clearNotice()
+        let failingCoordinator = StoreKitPurchaseCoordinator(
+            controller: controller,
+            loadProducts: { throw SampleFailureError(text: "Load failed") },
+            purchaseProduct: { _ in .userCancelled }
+        )
+        _ = await failingCoordinator.loadProducts()
+        #expect(failingCoordinator.notice == .failed("Load failed"))
+        let preCancelledTask = await Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return failingCoordinator.startPurchase(lifetimeProduct)
+        }.value
+        #expect(preCancelledTask == nil)
+        #expect(failingCoordinator.notice == .failed("Load failed"))
+        #expect(controller.isPurchasing == false)
+
+        // 1. Synchronous startPurchase closes single-turn window against duplicate purchase, restore, and redeem.
+        let task1 = try #require(activeCoordinator.startPurchase(lifetimeProduct))
+        #expect(activeCoordinator.isPurchasing == true)
+        #expect(activeCoordinator.purchasingProductID == lifetimeProduct.id)
+        #expect(activeCoordinator.isBusy == true)
+        #expect(controller.isPurchasing == true)
+        #expect(controller.isBusy == true)
+        #expect(activeCoordinator.startPurchase(monthlyProduct) == nil)
+        #expect(controller.startRestore() == nil)
+        #if canImport(SwiftUI)
+        #expect(RedeemCodeSheetCoordinator.isPresentationBlocked(for: controller) == true)
+        #endif
+
+        await purchaseGate.waitUntilParked()
+        await purchaseGate.release()
+        let result1 = await task1.value
+        #expect(result1 == .purchased(EntitlementSnapshot(isPro: true, hasPermanentLicense: true)))
+        #expect(activeCoordinator.isPurchasing == false)
+        #expect(activeCoordinator.purchasingProductID == nil)
+        #expect(purchaseCalls.withLock { $0 } == 1)
+
+        // 2. Same-turn startRestore blocks immediate startPurchase.
+        let restoreTask = try #require(controller.startRestore())
+        #expect(controller.isRestoring == true)
+        #expect(activeCoordinator.startPurchase(lifetimeProduct) == nil)
+        #expect(purchaseCalls.withLock { $0 } == 1)
+        await restoreGate.waitUntilParked()
+        await restoreGate.release()
+        await restoreTask.value
+
+        // 3. Cancelling launched task before it runs skips purchaseHandler and clears flags.
+        let cancelledTask = try #require(activeCoordinator.startPurchase(monthlyProduct))
+        #expect(activeCoordinator.isPurchasing == true)
+        #expect(activeCoordinator.purchasingProductID == monthlyProduct.id)
+        cancelledTask.cancel()
+        let cancelledResult = await cancelledTask.value
+        #expect(cancelledResult == nil)
+        #expect(activeCoordinator.isPurchasing == false)
+        #expect(activeCoordinator.purchasingProductID == nil)
+        #expect(controller.isPurchasing == false)
+        #expect(purchaseCalls.withLock { $0 } == 1)
+
+        // 4. controller.reset() before launched task runs prevents stale purchase from touching fresh purchase.
+        let resetGate = CoordinatorTestGate()
+        let resetCalls = Mutex(0)
+        let resetCoordinator = StoreKitPurchaseCoordinator(
+            controller: controller,
+            loadProducts: { [lifetimeProduct, monthlyProduct] },
+            purchaseProduct: { productID in
+                resetCalls.withLock { $0 += 1 }
+                await resetGate.wait()
+                return productID == monthlyProduct.id ? .pending : .userCancelled
+            }
+        )
+        let staleStart = try #require(resetCoordinator.startPurchase(lifetimeProduct))
+        controller.reset()
+        let freshStart = try #require(resetCoordinator.startPurchase(monthlyProduct))
+        #expect(resetCoordinator.purchasingProductID == monthlyProduct.id)
+        await resetGate.release()
+        #expect(await staleStart.value == nil)
+        #expect(await freshStart.value == .pending)
+        #expect(resetCalls.withLock { $0 } == 1)
+        #expect(resetCoordinator.isPurchasing == false)
+        #expect(resetCoordinator.purchasingProductID == nil)
+
+        // 5. Deallocating coordinator before launched task runs still releases controller.isPurchasing.
+        controller.reset()
+        var ephemeral: StoreKitPurchaseCoordinator? = StoreKitPurchaseCoordinator(
+            controller: controller,
+            loadProducts: { [] },
+            purchaseProduct: { _ in .userCancelled }
+        )
+        let ephemeralTask = try #require(ephemeral?.startPurchase(lifetimeProduct.id))
+        #expect(controller.isPurchasing == true)
+        ephemeral = nil
+        coordinator = nil
+        #expect(await ephemeralTask.value == nil)
+        #expect(controller.isPurchasing == false)
+    }
+
+    #if canImport(UIKit) && !os(watchOS)
+    @Test("startPurchase(_:confirmIn:) overloads type-check for product ID and StoreKitProduct")
+    func startPurchaseConfirmInOverloadsTypeCheck() {
+        let byID: (StoreKitPurchaseCoordinator) -> (String, UIScene) -> Task<StoreKitPurchaseResult?, Never>? = {
+            coordinator in { coordinator.startPurchase($0, confirmIn: $1) }
+        }
+        let byProduct:
+            (StoreKitPurchaseCoordinator) -> (StoreKitProduct, UIScene) -> Task<StoreKitPurchaseResult?, Never>? = {
+                coordinator in { coordinator.startPurchase($0, confirmIn: $1) }
+            }
+        _ = (byID, byProduct)
     }
     #endif
     #endif
