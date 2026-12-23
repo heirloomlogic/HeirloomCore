@@ -305,11 +305,13 @@ enum RedeemCodeSheetCoordinator {
             }
             let url = RedeemCodeURL.url(appID: appID, code: code)
             if controller.hasCustomURLOpener {
-                let opened = await controller.openRedeemCode(appID: appID, code: code)
-                if opened {
+                switch await controller.openRedeemCodeOutcome(appID: appID, code: code) {
+                case .opened:
                     onCompletion?(.openedExternalURL(url))
-                } else {
+                case .failedToOpen:
                     onCompletion?(.failed(RedeemCodeError.unableToOpenRedemptionURL(url)))
+                case .cancelled:
+                    onCompletion?(.cancelled)
                 }
             } else {
                 let token = controller.beginRedeemingCode()

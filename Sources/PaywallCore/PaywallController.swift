@@ -29,6 +29,12 @@ package struct PurchaseToken: Hashable, Sendable {
     let rawValue: UInt64
 }
 
+package enum ExternalRedemptionOpenOutcome: Sendable, Equatable {
+    case opened
+    case failedToOpen
+    case cancelled
+}
+
 package enum OfferCodePresentationResult: Sendable {
     case redeemed(productID: String?, finish: (@Sendable () async -> Void)?)
     case failed(any Error)
@@ -332,18 +338,26 @@ public final class PaywallController {
     ///   or restore, unsupported, or opening failed.
     @discardableResult
     public func openRedeemCode(appID: String? = nil, code: String? = nil) async -> Bool {
-        guard !Task.isCancelled, !isPurchasing, !isRestoring else { return false }
+        await openRedeemCodeOutcome(appID: appID, code: code) == .opened
+    }
+
+    package func openRedeemCodeOutcome(
+        appID: String? = nil,
+        code: String? = nil
+    ) async -> ExternalRedemptionOpenOutcome {
+        guard !Task.isCancelled, !isPurchasing, !isRestoring else { return .cancelled }
         let url = RedeemCodeURL.url(appID: appID, code: code)
         if !hasCustomURLOpener, !Self.isRedeemCodeSupported {
             paywallControllerLogger.notice("Offer code redemption is unavailable on this platform.")
-            return false
+            return .failedToOpen
         }
         let token = beginRedeemingCode()
         defer { endRedeemingCode(token) }
         let opened = await openURL(url)
-        guard opened, !Task.isCancelled, activeRedemptionTokens.contains(token) else { return false }
+        guard !Task.isCancelled, activeRedemptionTokens.contains(token) else { return .cancelled }
+        guard opened else { return .failedToOpen }
         beginExternalRedemption()
-        return true
+        return .opened
     }
 
     /// Marks the controller as waiting for an external redemption flow (such as

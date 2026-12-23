@@ -671,6 +671,47 @@ struct RedeemCodeViewTests {
     }
     #endif
     #endif
+
+    @Test("external URL handoff with custom URL opener reports .cancelled when reset occurs mid-openURL")
+    func externalURLHandoffReportsCancelledOnReset() async {
+        let gate = ViewTestGate()
+        let controller = PaywallController(
+            service: MockPaywallService(),
+            openURL: { _ in
+                await gate.wait()
+                return true
+            }
+        )
+        var isPresented = true
+        let binding = Binding(get: { isPresented }, set: { isPresented = $0 })
+        var receivedOutcome: RedeemCodeOutcome?
+
+        RedeemCodeSheetCoordinator.scheduleExternalURLHandoff(
+            isPresented: binding,
+            controller: controller,
+            appID: "123",
+            code: "PROMO",
+            systemOpenURL: { _, completion in
+                Issue.record("System URL opener must not be called when custom opener is configured")
+                completion(true)
+            },
+            onCompletion: { receivedOutcome = $0 }
+        )
+
+        await gate.waitUntilParked()
+        controller.reset()
+        await gate.release()
+
+        for _ in 0..<200 where receivedOutcome == nil {
+            await Task.yield()
+        }
+        #expect(isPresented == false)
+        #expect(controller.isAwaitingExternalRedemption == false)
+        guard case .cancelled = receivedOutcome else {
+            Issue.record("Expected .cancelled after reset mid-openURL, got \(String(describing: receivedOutcome))")
+            return
+        }
+    }
 }
 
 private actor ViewTestGate {

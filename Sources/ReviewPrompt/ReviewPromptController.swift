@@ -148,22 +148,26 @@ public final class ReviewPromptController {
     }
 
     /// Records an app launch, initializing `firstLaunchAt` on launch #1, and
-    /// persists the updated history.
+    /// persists the updated history. Leaves ``history`` unchanged when the
+    /// backing store rejects the write.
     public func recordLaunch() {
         reconcileStoreState()
         guard !isStoreUnreadable, !hasPendingReset else { return }
-        let (nextLaunchCount, overflowed) = history.launchCount.addingReportingOverflow(1)
-        history.launchCount = overflowed ? .max : nextLaunchCount
-        if history.firstLaunchAt == nil {
-            history.firstLaunchAt = now()
+        var updated = history
+        let (nextLaunchCount, overflowed) = updated.launchCount.addingReportingOverflow(1)
+        updated.launchCount = overflowed ? .max : nextLaunchCount
+        if updated.firstLaunchAt == nil {
+            updated.firstLaunchAt = now()
         }
-        persistHistory()
+        _ = persistUpdatedHistory(updated)
     }
 
     /// Records activity on the current local calendar day so
     /// ``ReviewPromptConfiguration/minimumActiveDays`` can count distinct days
-    /// of use in long-running apps. Call it on launch and whenever the app
-    /// becomes active; repeat calls on the same day do not write to the store.
+    /// of use in long-running apps. Also initializes `firstLaunchAt` when unset
+    /// so active-day-only apps can satisfy `minimumTimeSinceFirstLaunch`. Call
+    /// it on launch and whenever the app becomes active; repeat calls on the
+    /// same day do not write to the store.
     ///
     /// Does nothing while the store is unreadable or a reset is still pending.
     /// A failed write leaves the day unrecorded so a later call retries it.
@@ -174,23 +178,22 @@ public final class ReviewPromptController {
     public func recordActiveDay(in timeZone: TimeZone = .current) -> Bool {
         reconcileStoreState()
         guard !isStoreUnreadable, !hasPendingReset else { return false }
+        let timestamp = now()
         var updated = history
-        guard updated.recordActiveDay(ReviewPromptHistory.dayStamp(for: now(), in: timeZone)) else {
+        guard updated.recordActiveDay(ReviewPromptHistory.dayStamp(for: timestamp, in: timeZone)) else {
             return false
         }
-        guard store.setValue(updated, for: storageKey) else {
-            if case .unreadable = store.lookup(storageKey) {
-                isStoreUnreadable = true
-            }
-            return false
+        if updated.firstLaunchAt == nil {
+            updated.firstLaunchAt = timestamp
         }
-        history = updated
-        clearPendingCooldowns()
-        return true
+        return persistUpdatedHistory(updated)
     }
 
     /// Records `count` positive engagement events and optionally queues a
     /// review prompt if all eligibility conditions are satisfied.
+    ///
+    /// Leaves ``history`` unchanged and returns `false` without queuing a
+    /// prompt when the backing store rejects the write.
     ///
     /// - Parameters:
     ///   - count: Number of positive events to add (non-positive values are ignored).
@@ -204,12 +207,13 @@ public final class ReviewPromptController {
         guard count > 0 else { return false }
         reconcileStoreState()
         guard !isStoreUnreadable, !hasPendingReset else { return false }
-        let (nextTotal, overflowTotal) = history.positiveEventCount.addingReportingOverflow(count)
-        history.positiveEventCount = overflowTotal ? .max : nextTotal
-        let (nextSince, overflowSince) = history.positiveEventsSinceLastPrompt
+        var updated = history
+        let (nextTotal, overflowTotal) = updated.positiveEventCount.addingReportingOverflow(count)
+        updated.positiveEventCount = overflowTotal ? .max : nextTotal
+        let (nextSince, overflowSince) = updated.positiveEventsSinceLastPrompt
             .addingReportingOverflow(count)
-        history.positiveEventsSinceLastPrompt = overflowSince ? .max : nextSince
-        persistHistory()
+        updated.positiveEventsSinceLastPrompt = overflowSince ? .max : nextSince
+        guard persistUpdatedHistory(updated) else { return false }
         guard shouldRequest else { return false }
         return requestReviewIfEligible()
     }
@@ -561,6 +565,22 @@ public final class ReviewPromptController {
         case (nil, nil):
             nil
         }
+    }
+
+    @discardableResult
+    private func persistUpdatedHistory(_ updated: ReviewPromptHistory) -> Bool {
+        guard store.setValue(updated, for: storageKey) else {
+            if case .unreadable = store.lookup(storageKey) {
+                isStoreUnreadable = true
+                reviewPromptLogger.notice(
+                    "Review prompt history store became unreadable for key '\(storageKey.name)'."
+                )
+            }
+            return false
+        }
+        history = updated
+        clearPendingCooldowns()
+        return true
     }
 
     @discardableResult

@@ -563,12 +563,12 @@ public final class StoreKitPurchaseCoordinator {
             guard let self else { return }
             let wasUnlocked = previous.isPaid || previous.isPro
             let isUnlocked = current.isPaid || current.isPro
+            let gainedUnlock = (!wasUnlocked && isUnlocked) || (!previous.isPaid && current.isPaid)
             if isUnlocked {
                 self.notice = nil
             }
             if self.dismissPaywallOnUnlock,
-                !wasUnlocked,
-                isUnlocked,
+                gainedUnlock,
                 self.controller.requestedReason != nil
             {
                 self.controller.requestedReason = nil

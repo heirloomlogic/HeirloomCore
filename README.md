@@ -15,6 +15,7 @@ HeirloomCore provides focused, hardened building blocks behind standard SwiftUI 
 | `Analytics` | Serialized FIFO `AnalyticsClient`, screen stack, consent persistence, property diffing, `ConsoleAnalyticsService`, `RecordingAnalyticsService` | Yes | Yes (non-SwiftUI core) |
 | `FeatureFlags` | Deterministic FNV-1a/fmix64 rollout & variant bucketing, governance, `HTTPFeatureFlagsService`, `FlagEvaluator`, `FeatureFlagsController` | Yes | Yes (non-SwiftUI core) |
 | `ReviewPrompt` | `KeyValueStorage`-backed StoreKit `requestReview` throttling, cooldowns, and scene-safe SwiftUI/UIKit/AppKit presentation | Yes | Yes (non-SwiftUI core) |
+| `LoginItem` | Optional macOS `SMAppService.mainApp` login-item helper with optimistic UI reconciliation and optional `KeyValueStorage` mirroring | Yes (no-op off macOS) | Yes (no-op stub) |
 
 ## Requirements
 
@@ -46,6 +47,7 @@ And depend only on the products your target uses:
         .product(name: "Analytics", package: "HeirloomCore"),
         .product(name: "FeatureFlags", package: "HeirloomCore"),
         .product(name: "ReviewPrompt", package: "HeirloomCore"),
+        .product(name: "LoginItem", package: "HeirloomCore"),
     ]
 )
 ```
@@ -91,8 +93,8 @@ struct RootView: View {
         ContentView()
             .task { paywall.startObserving() }
             .storeKitPaywallService(storeKit)
-            .paywallSheet(controller: paywall) { reason in
-                UnlockSheet(reason: reason)
+            .paywallSheet(controller: paywall) {
+                UnlockSheet(reason: paywall.requestedReason)
             }
     }
 }

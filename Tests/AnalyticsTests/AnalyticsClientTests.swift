@@ -136,6 +136,77 @@ struct AnalyticsClientTests {
 
         #expect(await stalling.trackedEvents == [AnalyticsEvent("first")])
     }
+
+    @Test("syncIdentity re-emits .null property deletions after cancel and ignores pre-reset confirmed properties")
+    func syncIdentityPreservesRemovalsAcrossCancelAndReset() async {
+        let stalling = StallingAnalyticsService()
+        let client = AnalyticsClient(service: stalling)
+
+        // 1. Confirm initial identify with tier + beta.
+        client.syncIdentity(
+            AnalyticsIdentity(userID: "u1", userProperties: ["tier": .string("pro"), "beta": .bool(true)])
+        )
+        await client.flush()
+
+        // 2. Block the worker with a track call, enqueue a removal diff, then cancel before the diff executes.
+        client.track("blocker")
+        try? await stalling.trackStarted()
+        client.syncIdentity(AnalyticsIdentity(userID: "u1", userProperties: ["tier": .string("pro")]))
+        client.cancel()
+        await stalling.release()
+
+        // 3. Re-syncing the reduced property bag must still emit beta: .null.
+        client.syncIdentity(AnalyticsIdentity(userID: "u1", userProperties: ["tier": .string("pro")]))
+        await client.flush()
+
+        let identifyCalls = await stalling.recorder.identifyCalls
+        #expect(
+            identifyCalls == [
+                .init(userID: "u1", properties: ["tier": .string("pro"), "beta": .bool(true)]),
+                .init(userID: "u1", properties: ["tier": .string("pro"), "beta": .null]),
+            ]
+        )
+
+        // 4. After reset(), re-identifying u1 with fewer properties must not emit stale pre-reset .null keys.
+        client.reset()
+        client.syncIdentity(AnalyticsIdentity(userID: "u1", userProperties: ["plan": .string("free")]))
+        await client.flush()
+
+        let afterReset = await stalling.recorder.identifyCalls
+        #expect(
+            afterReset.last == .init(userID: "u1", properties: ["plan": .string("free")])
+        )
+    }
+
+    @Test("syncIdentity resync still emits .null for keys added by unconfirmed queued identifies")
+    func syncIdentityResyncPreservesPendingAdditionRemoval() async {
+        let stalling = StallingAnalyticsService()
+        let client = AnalyticsClient(service: stalling)
+
+        // Confirm baseline with only "a".
+        client.syncIdentity(AnalyticsIdentity(userID: "u1", userProperties: ["a": .int(1)]))
+        await client.flush()
+
+        // Stall worker, queue an identify adding "c", and overflow the identity queue so an older
+        // identity call is evicted (setting needsIdentityResync) while the "c" addition stays queued.
+        client.track("blocker")
+        try? await stalling.trackStarted()
+        client.syncIdentity(AnalyticsIdentity(userID: "u1", userProperties: ["a": .int(1), "b": .int(2)]))
+        client.syncIdentity(
+            AnalyticsIdentity(userID: "u1", userProperties: ["a": .int(1), "b": .int(2), "c": .int(3)])
+        )
+        for i in 0..<ServiceCallQueue.identityCapacity - 1 {
+            client.alias(newID: "alias-\(i)")
+        }
+
+        // Removing "c" before the queued addition confirms must still emit c: .null.
+        client.syncIdentity(AnalyticsIdentity(userID: "u1", userProperties: ["a": .int(1), "b": .int(2)]))
+        await stalling.release()
+        await client.flush()
+
+        let identifyCalls = await stalling.recorder.identifyCalls
+        #expect(identifyCalls.last == .init(userID: "u1", properties: ["a": .int(1), "b": .int(2), "c": .null]))
+    }
 }
 
 private final class UnpersistableKVStore: KeyValueStore, @unchecked Sendable {

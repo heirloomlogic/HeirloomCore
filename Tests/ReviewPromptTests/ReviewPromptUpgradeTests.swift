@@ -541,6 +541,79 @@ struct ReviewPromptUpgradeTests {
         return condition()
     }
     #endif
+
+    @Test("recordActiveDay initializes firstLaunchAt so active-day-only apps become eligible after default age gate")
+    func recordActiveDayInitializesFirstLaunchAt() throws {
+        let utc = try #require(TimeZone(secondsFromGMT: 0))
+        let clock = Mutex(Self.t0)
+        let config = ReviewPromptConfiguration(
+            minimumLaunchCount: 0,
+            minimumActiveDays: 2,
+            minimumPositiveEvents: 1,
+            cooldown: .zero,
+            paywallCooldown: .zero,
+            errorCooldown: .zero,
+            presentationDelay: .zero
+        )
+        let controller = ReviewPromptController(
+            store: InMemoryKeyValueStore(),
+            configuration: config,
+            appVersion: { "1.0" },
+            now: { clock.withLock { $0 } },
+            isSupported: true
+        )
+
+        #expect(controller.recordActiveDay(in: utc) == true)
+        #expect(controller.history.firstLaunchAt == Self.t0)
+        controller.recordPositiveEvent()
+        #expect(controller.eligibility() == .insufficientActiveDays(current: 1, required: 2))
+
+        // Day 2: meets active-day count, still waiting on default 3-day age gate.
+        clock.withLock { $0 = Self.t0.addingTimeInterval(86_400) }
+        #expect(controller.recordActiveDay(in: utc) == true)
+        #expect(controller.history.firstLaunchAt == Self.t0)
+        if case .insufficientTimeSinceFirstLaunch = controller.eligibility() {
+        } else {
+            Issue.record("Expected insufficientTimeSinceFirstLaunch, got \(controller.eligibility())")
+        }
+
+        // Day 4: eligible without ever calling recordLaunch().
+        clock.withLock { $0 = Self.t0.addingTimeInterval(3 * 86_400 + 1) }
+        #expect(controller.eligibility() == .eligible)
+    }
+
+    @Test("recordLaunch and recordPositiveEvent stay transactional when store rejects writes")
+    func recordLaunchAndPositiveEventAreTransactional() {
+        let store = CountingKeyValueStore()
+        let controller = ReviewPromptController(
+            store: store,
+            configuration: Self.permissiveConfiguration(),
+            appVersion: { "1.0" },
+            now: { Self.t0 },
+            isSupported: true
+        )
+        controller.recordLaunch()
+        controller.recordLaunch()
+        #expect(controller.history.launchCount == 2)
+        #expect(controller.history.positiveEventCount == 0)
+
+        store.setWritesEnabled(false)
+        controller.recordLaunch()
+        #expect(controller.history.launchCount == 2)
+        let queuedWhileUnwritable = controller.recordPositiveEvent(requestReviewIfEligible: true)
+        #expect(queuedWhileUnwritable == false)
+        #expect(controller.history.positiveEventCount == 0)
+        #expect(controller.history.positiveEventsSinceLastPrompt == 0)
+        #expect(controller.hasPendingPrompt == false)
+
+        store.setWritesEnabled(true)
+        controller.recordLaunch()
+        #expect(controller.history.launchCount == 3)
+        #expect(controller.recordPositiveEvent(requestReviewIfEligible: true) == true)
+        #expect(controller.history.positiveEventCount == 1)
+        #expect(controller.history.positiveEventsSinceLastPrompt == 1)
+        #expect(controller.hasPendingPrompt == true)
+    }
 }
 
 /// Wraps an in-memory store, counting writes and optionally refusing them.

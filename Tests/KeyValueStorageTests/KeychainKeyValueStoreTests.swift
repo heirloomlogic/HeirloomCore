@@ -545,6 +545,14 @@ struct KeychainWriteRetryTests {
         #expect(result.status == errSecMissingEntitlement)
         #expect(updateCalls == 0)
     }
+
+    @Test("classifyAddIfAbsent distinguishes added, duplicate, and failure statuses")
+    func classifyAddIfAbsentOutcomes() {
+        #expect(KeychainKeyValueStore.classifyAddIfAbsent(errSecSuccess) == .added)
+        #expect(KeychainKeyValueStore.classifyAddIfAbsent(errSecDuplicateItem) == .alreadyExists)
+        #expect(KeychainKeyValueStore.classifyAddIfAbsent(errSecMissingEntitlement) == .failed)
+        #expect(KeychainKeyValueStore.classifyAddIfAbsent(errSecInteractionNotAllowed) == .failed)
+    }
 }
 
 // MARK: - Identity recovery

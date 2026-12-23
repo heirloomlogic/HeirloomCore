@@ -193,6 +193,84 @@ struct DeviceIdentityTests {
         _ = DeviceIdentitySessionCache.identity(for: liveStore, key: .deviceID)
         #expect(DeviceIdentitySessionCache.retainedObjectEntryCount == 1)
     }
+
+    @Test("concurrent first-launch deviceIdentity calls mint and persist a single UUID")
+    func concurrentFirstLaunchMintIsAtomic() async throws {
+        let memory = InMemoryKeyValueStore()
+        let memoryResults = await withTaskGroup(of: String.self, returning: Set<String>.self) { group in
+            for _ in 0..<50 {
+                group.addTask { memory.deviceIdentity() }
+            }
+            var seen: Set<String> = []
+            for await id in group {
+                seen.insert(id)
+            }
+            return seen
+        }
+        #expect(memoryResults.count == 1)
+        let memoryID = try #require(memoryResults.first)
+        #expect(UUID(uuidString: memoryID) != nil)
+        #expect(memory.value(.deviceID) == memoryID)
+
+        let suiteName = "heirloomcore.test.identity.atomic.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let defaultsStore = UserDefaultsKeyValueStore(suite: defaults)
+        let defaultsResults = await withTaskGroup(of: String.self, returning: Set<String>.self) { group in
+            for _ in 0..<50 {
+                group.addTask { defaultsStore.deviceIdentity() }
+            }
+            var seen: Set<String> = []
+            for await id in group {
+                seen.insert(id)
+            }
+            return seen
+        }
+        #expect(defaultsResults.count == 1)
+        let defaultsID = try #require(defaultsResults.first)
+        #expect(UUID(uuidString: defaultsID) != nil)
+        #expect(defaultsStore.value(.deviceID) == defaultsID)
+    }
+
+    @Test("unreadable store transitioning to missing persists the previously cached session UUID")
+    func unreadableToMissingPersistsSessionUUID() {
+        let store = InMemoryKeyValueStore()
+        store.setUnreadable(true, for: .deviceID)
+
+        let sessionID = store.deviceIdentity()
+        #expect(UUID(uuidString: sessionID) != nil)
+
+        store.setUnreadable(false, for: .deviceID)
+        let unlockedID = store.deviceIdentity()
+        #expect(unlockedID == sessionID)
+        #expect(store.value(.deviceID) == sessionID)
+
+        // Removing the persisted ID afterward must mint a fresh UUID rather than resurrecting sessionID.
+        #expect(store.removeValue(for: .deviceID) == true)
+        let rotatedID = store.deviceIdentity()
+        #expect(UUID(uuidString: rotatedID) != nil)
+        #expect(rotatedID != sessionID)
+        #expect(store.value(.deviceID) == rotatedID)
+    }
+
+    @Test("resolving a pre-existing ID clears the locked-boot session UUID so later removal rotates cleanly")
+    func resolvingExistingIdentityClearsSessionCache() {
+        let store = InMemoryKeyValueStore()
+        store.setValue("persisted-id", for: .deviceID)
+        store.setUnreadable(true, for: .deviceID)
+
+        let tempSessionID = store.deviceIdentity()
+        #expect(tempSessionID != "persisted-id")
+
+        store.setUnreadable(false, for: .deviceID)
+        #expect(store.deviceIdentity() == "persisted-id")
+
+        #expect(store.removeValue(for: .deviceID) == true)
+        let rotatedID = store.deviceIdentity()
+        #expect(UUID(uuidString: rotatedID) != nil)
+        #expect(rotatedID != tempSessionID)
+        #expect(rotatedID != "persisted-id")
+    }
 }
 
 private final class RacingKeyValueStore: KeyValueStore, @unchecked Sendable {
