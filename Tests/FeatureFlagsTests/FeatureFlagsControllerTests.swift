@@ -130,4 +130,65 @@ struct FeatureFlagsControllerTests {
         controller.recordExposure(of: checkout)
         #expect(exposures.withLock { $0 }.count == 5)
     }
+
+    @Test("pre-cancelled refresh(force:) skips network work and does not cancel an in-flight refresh")
+    func preCancelledForceRefreshLeavesInFlightUntouched() async throws {
+        let entered = AsyncStream<Void>.makeStream()
+        let releaseStream = AsyncStream<Void>.makeStream()
+        let fetchCount = Mutex(0)
+        let fetchedConfig = FeatureFlagsConfig(version: 1, flags: ["beta": .boolean(rollout: 100)])
+
+        struct GatedFeatureFlagsService: FeatureFlagsService {
+            let onFetch: @Sendable () async throws -> FeatureFlagsConfig
+            func fetch() async throws -> FeatureFlagsConfig { try await onFetch() }
+        }
+
+        let service = GatedFeatureFlagsService {
+            let count = fetchCount.withLock { value -> Int in
+                value += 1
+                return value
+            }
+            if count == 1 {
+                entered.continuation.yield()
+                var releaseIter = releaseStream.stream.makeAsyncIterator()
+                _ = await releaseIter.next()
+                try Task.checkCancellation()
+            }
+            return fetchedConfig
+        }
+        let controller = FeatureFlagsController(
+            service: service,
+            keyValueStore: InMemoryKeyValueStore(),
+            deviceID: "device-1"
+        )
+
+        // Idle pre-cancelled call does nothing.
+        let idleTask = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            await controller.refresh(force: true)
+        }
+        await idleTask.value
+        #expect(fetchCount.withLock { $0 } == 0)
+        #expect(controller.isFetching == false)
+
+        // Live refresh remains undisturbed by pre-cancelled force refresh.
+        let liveTask = Task { await controller.refresh(force: true) }
+        var enteredIter = entered.stream.makeAsyncIterator()
+        _ = await enteredIter.next()
+        entered.continuation.finish()
+
+        let cancelledForce = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            await controller.refresh(force: true)
+        }
+        await cancelledForce.value
+        #expect(controller.isFetching == true)
+        #expect(fetchCount.withLock { $0 } == 1)
+
+        releaseStream.continuation.yield()
+        releaseStream.continuation.finish()
+        await liveTask.value
+        #expect(controller.isFetching == false)
+        #expect(controller.isEnabled(BoolFlag("beta", default: false)) == true)
+    }
 }

@@ -103,6 +103,7 @@ public final class FeatureFlagsController {
     /// Fetches updated flags from `service`, debounced by ``RefreshPolicy``
     /// unless `force` is `true`.
     public func refresh(force: Bool = false) async {
+        guard !Task.isCancelled else { return }
         if !force {
             guard !isFetching, !shouldDebounce() else { return }
         }

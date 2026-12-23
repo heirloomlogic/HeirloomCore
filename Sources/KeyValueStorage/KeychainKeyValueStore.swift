@@ -161,6 +161,49 @@ public struct KeychainKeyValueStore: SecureKeyValueStore, Sendable {
         return true
     }
 
+    internal enum AddIfAbsentResult: Equatable, Sendable {
+        case added
+        case alreadyExists
+        case failed
+    }
+
+    static func classifyAddIfAbsent(_ status: OSStatus) -> AddIfAbsentResult {
+        switch status {
+        case errSecSuccess:
+            .added
+        case errSecDuplicateItem:
+            .alreadyExists
+        default:
+            .failed
+        }
+    }
+
+    /// Inserts `value` only when no item already exists for `key` (never calls
+    /// `SecItemUpdate`), preventing concurrent first-launch writers from
+    /// overwriting each other's freshly minted value.
+    func addValueIfAbsent<Value: Codable>(_ value: Value, for key: KVKey<Value>) -> AddIfAbsentResult {
+        let data: Data
+        do {
+            data = try encoder.encode(value)
+        } catch {
+            report("Encode failed", key: key.name, error: error)
+            return .failed
+        }
+
+        let query = baseQuery(account: key.name)
+        let valueAttributes: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: accessibility.rawValue,
+        ]
+        let addQuery = query.merging(valueAttributes) { $1 } as CFDictionary
+        let status = SecItemAdd(addQuery, nil)
+        let result = Self.classifyAddIfAbsent(status)
+        if result == .failed {
+            report("Keychain add failed", key: key.name, status: status)
+        }
+        return result
+    }
+
     static func writeWithRetry(
         maxAttempts: Int = 3,
         add: () -> OSStatus,

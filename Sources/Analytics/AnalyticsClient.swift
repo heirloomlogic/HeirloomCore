@@ -33,6 +33,9 @@ public final class AnalyticsClient {
     public private(set) var lastIdentifiedUserID: String?
 
     private var lastIdentifiedProperties: [String: AnalyticsValue] = [:]
+    private var lastConfirmedUserID: String?
+    private var lastConfirmedProperties: [String: AnalyticsValue] = [:]
+    private var identityResetGeneration: UInt64 = 0
 
     private let service: any AnalyticsService
     private let preferences: (any KeyValueStore)?
@@ -211,13 +214,14 @@ public final class AnalyticsClient {
             guard needsIdentityResync || identity.userProperties != lastIdentifiedProperties else {
                 return
             }
-            let diff =
-                needsIdentityResync
-                ? identity.userProperties
-                : AnalyticsIdentity.propertyDiff(
-                    from: lastIdentifiedProperties,
-                    to: identity.userProperties
-                )
+            var baseline = lastIdentifiedProperties
+            if needsIdentityResync, lastConfirmedUserID == userID {
+                baseline.merge(lastConfirmedProperties) { current, _ in current }
+            }
+            let diff = AnalyticsIdentity.propertyDiff(
+                from: baseline,
+                to: identity.userProperties
+            )
             lastIdentifiedProperties = identity.userProperties
             enqueueIdentify(userID: userID, properties: diff)
         } else {
@@ -239,6 +243,9 @@ public final class AnalyticsClient {
     public func reset() {
         lastIdentifiedUserID = nil
         lastIdentifiedProperties = [:]
+        lastConfirmedUserID = nil
+        lastConfirmedProperties = [:]
+        identityResetGeneration &+= 1
         unconfirmedIdentifySeq = nil
         needsIdentityResync = false
         let service = self.service
@@ -262,6 +269,9 @@ public final class AnalyticsClient {
         if optedOut {
             lastIdentifiedUserID = nil
             lastIdentifiedProperties = [:]
+            lastConfirmedUserID = nil
+            lastConfirmedProperties = [:]
+            identityResetGeneration &+= 1
             unconfirmedIdentifySeq = nil
             needsIdentityResync = false
             pending.removeAll { !$0.kind.survivesOptOut }
@@ -396,18 +406,41 @@ public final class AnalyticsClient {
         let service = self.service
         enqueuedCallSeq &+= 1
         let seq = enqueuedCallSeq
+        let resetGen = identityResetGeneration
         unconfirmedIdentifySeq = seq
         needsIdentityResync = false
         enqueue(.identity, sequence: seq) { [weak self] in
             await service.identify(userID: userID, properties: properties)
             guard !Task.isCancelled else { return }
-            await self?.confirmIdentify(sequence: seq)
+            await self?.confirmIdentify(
+                sequence: seq,
+                userID: userID,
+                properties: properties,
+                resetGeneration: resetGen
+            )
         }
     }
 
-    private func confirmIdentify(sequence seq: UInt64) {
+    private func confirmIdentify(
+        sequence seq: UInt64,
+        userID: String,
+        properties: [String: AnalyticsValue],
+        resetGeneration: UInt64
+    ) {
         if unconfirmedIdentifySeq == seq {
             unconfirmedIdentifySeq = nil
+        }
+        guard resetGeneration == identityResetGeneration else { return }
+        if lastConfirmedUserID != userID {
+            lastConfirmedUserID = userID
+            lastConfirmedProperties = [:]
+        }
+        for (key, value) in properties {
+            if value.isNull {
+                lastConfirmedProperties.removeValue(forKey: key)
+            } else {
+                lastConfirmedProperties[key] = value
+            }
         }
     }
 
@@ -423,11 +456,13 @@ public final class AnalyticsClient {
                 enqueuedCallSeq &+= 1
                 return enqueuedCallSeq
             }()
-        if let evicted = pending.append(QueuedServiceCall(kind: kind, sequence: seq, work: work)),
-            evicted.sequence == unconfirmedIdentifySeq
-        {
-            unconfirmedIdentifySeq = nil
-            needsIdentityResync = true
+        if let evicted = pending.append(QueuedServiceCall(kind: kind, sequence: seq, work: work)) {
+            if evicted.sequence == unconfirmedIdentifySeq {
+                unconfirmedIdentifySeq = nil
+                needsIdentityResync = true
+            } else if evicted.kind == .identity, lastIdentifiedUserID != nil {
+                needsIdentityResync = true
+            }
         }
         resumeSatisfiedFlushWaiters()
         startWorkerIfIdle()

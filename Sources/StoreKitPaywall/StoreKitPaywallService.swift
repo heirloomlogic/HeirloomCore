@@ -63,6 +63,7 @@ public actor StoreKitPaywallService: PaywallService, RedeemableProductIDProvider
     private var highestObservedClock: Date?
     private var inFlightPurchasedTransactions: [UInt64: InFlightPurchase] = [:]
     private var invalidatedPurchasedTransactionIDs: Set<UInt64> = []
+    private var purchaseReconcileTasks: [UUID: Task<Void, Never>] = [:]
 
     /// Creates a StoreKit 2 paywall service with an explicit configuration.
     public init(
@@ -149,6 +150,9 @@ public actor StoreKitPaywallService: PaywallService, RedeemableProductIDProvider
         updatesTask?.cancel()
         statusUpdatesTask?.cancel()
         trialExpiryTask?.cancel()
+        for task in purchaseReconcileTasks.values {
+            task.cancel()
+        }
         for continuation in continuations.values {
             continuation.finish()
         }
@@ -460,35 +464,102 @@ public actor StoreKitPaywallService: PaywallService, RedeemableProductIDProvider
                     recordedAt: currentTime
                 )
             }
-            for attempt in 0..<8 {
-                try Task.checkCancellation()
-                let startEpoch = reconcileCacheClearIfNeeded()
-                let generation = beginEvaluation()
-                let included =
-                    (attempt == 0 && startEpoch == purchaseEpoch && shouldPreserveInFlight
-                        && !invalidatedPurchasedTransactionIDs.contains(transaction.id))
-                    ? transaction : nil
-                let evaluated = try await evaluateSnapshot(including: included)
-                try Task.checkCancellation()
-                let endEpoch = reconcileCacheClearIfNeeded()
-                if endEpoch != startEpoch || evaluated.invalidatedDuringEval {
-                    continue
+            do {
+                for attempt in 0..<8 {
+                    try Task.checkCancellation()
+                    let startEpoch = reconcileCacheClearIfNeeded()
+                    let generation = beginEvaluation()
+                    let included =
+                        (attempt == 0 && startEpoch == purchaseEpoch && shouldPreserveInFlight
+                            && !invalidatedPurchasedTransactionIDs.contains(transaction.id))
+                        ? transaction : nil
+                    let evaluated = try await evaluateSnapshot(including: included)
+                    try Task.checkCancellation()
+                    let endEpoch = reconcileCacheClearIfNeeded()
+                    if endEpoch != startEpoch || evaluated.invalidatedDuringEval {
+                        continue
+                    }
+                    let snapshot = evaluated.snapshot
+                    if generation >= committedGeneration {
+                        committedGeneration = generation
+                        latestCommittedSnapshot = snapshot
+                        broadcast(snapshot)
+                    }
+                    return .purchased(snapshot)
                 }
-                let snapshot = evaluated.snapshot
-                if generation >= committedGeneration {
-                    committedGeneration = generation
-                    latestCommittedSnapshot = snapshot
-                    broadcast(snapshot)
+                throw EntitlementReadError.superseded
+            } catch {
+                if error is CancellationError || Task.isCancelled {
+                    schedulePostPurchaseReconciliation(
+                        transaction: transaction,
+                        purchaseEpoch: purchaseEpoch,
+                        shouldPreserveInFlight: shouldPreserveInFlight
+                    )
                 }
-                return .purchased(snapshot)
+                throw error
             }
-            throw EntitlementReadError.superseded
         case .pending:
             return .pending
         case .userCancelled:
             return .userCancelled
         case .unknown:
             throw StoreKitPaywallError.unknownPurchaseResult
+        }
+    }
+
+    private func schedulePostPurchaseReconciliation(
+        transaction: StoreKitTransactionRecord,
+        purchaseEpoch: UInt64,
+        shouldPreserveInFlight: Bool
+    ) {
+        guard reconcileCacheClearIfNeeded() == purchaseEpoch,
+            shouldPreserveInFlight,
+            !invalidatedPurchasedTransactionIDs.contains(transaction.id)
+        else { return }
+        let taskID = UUID()
+        purchaseReconcileTasks[taskID] = Task { [weak self] in
+            guard let self else { return }
+            await self.reconcileCancelledFinishedPurchase(
+                taskID: taskID,
+                transaction: transaction,
+                purchaseEpoch: purchaseEpoch
+            )
+        }
+    }
+
+    private func reconcileCancelledFinishedPurchase(
+        taskID: UUID,
+        transaction: StoreKitTransactionRecord,
+        purchaseEpoch: UInt64
+    ) async {
+        defer { purchaseReconcileTasks.removeValue(forKey: taskID) }
+        for attempt in 0..<8 {
+            guard !Task.isCancelled else { return }
+            let startEpoch = reconcileCacheClearIfNeeded()
+            guard startEpoch == purchaseEpoch else { return }
+            let generation = beginEvaluation()
+            let included =
+                (attempt == 0 && !invalidatedPurchasedTransactionIDs.contains(transaction.id))
+                ? transaction : nil
+            do {
+                let evaluated = try await evaluateSnapshot(including: included)
+                guard reconcileCacheClearIfNeeded() == startEpoch else { return }
+                if evaluated.invalidatedDuringEval {
+                    continue
+                }
+                if generation >= committedGeneration {
+                    let snapshot = evaluated.snapshot
+                    committedGeneration = generation
+                    latestCommittedSnapshot = snapshot
+                    broadcast(snapshot)
+                }
+                return
+            } catch {
+                logger.warning(
+                    "Post-cancellation entitlement reconciliation failed for \(transaction.productID, privacy: .public): \(error.localizedDescription)"
+                )
+                return
+            }
         }
     }
 

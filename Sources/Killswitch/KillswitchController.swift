@@ -98,6 +98,7 @@ public final class KillswitchController {
     /// Evaluates the cached config if fresh, or fetches a fresh config from the
     /// network when expired or when `force` is `true`.
     public func fetch(force: Bool = false) async {
+        guard !Task.isCancelled else { return }
         if !force {
             guard !isFetching else { return }
             let cacheAge = lastFetchedAt.map { now().timeIntervalSince($0) }

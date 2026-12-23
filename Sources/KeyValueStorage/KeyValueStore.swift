@@ -246,4 +246,51 @@ public final class InMemoryKeyValueStore: SecureKeyValueStore {
     public func snapshot() -> [String: Data] {
         storage.withLock { $0.values }
     }
+
+    internal enum AtomicDeviceIdentityOutcome {
+        case resolved(String)
+        case unreadable
+        case writeFailed(String)
+    }
+
+    internal func resolveOrMintDeviceIdentity(
+        for key: KVKey<String>,
+        preferredCandidate: String?,
+        recover: (Data) -> String?
+    ) -> AtomicDeviceIdentityOutcome {
+        let candidate = preferredCandidate ?? UUID().uuidString
+        let outcome: (result: AtomicDeviceIdentityOutcome, encodeError: (any Error)?) = storage.withLock { state in
+            guard !state.allUnreadable, !state.unreadableKeys.contains(key.name) else {
+                return (.unreadable, nil)
+            }
+            if let existingData = state.values[key.name] {
+                if let existing = try? decoder.decode(String.self, from: existingData),
+                    existing.contains(where: { !$0.isWhitespace })
+                {
+                    return (.resolved(existing), nil)
+                }
+                if let recovered = recover(existingData) {
+                    if let encoded = try? encoder.encode(recovered) {
+                        state.values[key.name] = encoded
+                    }
+                    return (.resolved(recovered), nil)
+                }
+            }
+            do {
+                let encoded = try encoder.encode(candidate)
+                state.values[key.name] = encoded
+                return (.resolved(candidate), nil)
+            } catch {
+                return (.writeFailed(candidate), error)
+            }
+        }
+        if let encodeError = outcome.encodeError {
+            logger.error(
+                "Encode failed for key '\(key.name)'",
+                privateDetail: encodeError.localizedDescription
+            )
+            assertionFailure("Encode failed for key '\(key.name)': \(encodeError)")
+        }
+        return outcome.result
+    }
 }

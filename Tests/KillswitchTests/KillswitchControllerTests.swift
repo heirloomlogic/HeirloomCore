@@ -152,4 +152,59 @@ struct KillswitchControllerTests {
         await controller.openUpdateURL()
         #expect(opened.withLock { $0 } == [URL(static: "https://apps.apple.com/app/id1")])
     }
+
+    @Test("pre-cancelled fetch(force:) skips network work and does not cancel an in-flight fetch")
+    func preCancelledForceFetchLeavesInFlightUntouched() async throws {
+        let entered = AsyncStream<Void>.makeStream()
+        let gate = Mutex<CheckedContinuation<Void, Never>?>(nil)
+        let fetchCount = Mutex(0)
+        let service = KillswitchService(
+            fetch: {
+                let count = fetchCount.withLock { value -> Int in
+                    value += 1
+                    return value
+                }
+                if count == 1 {
+                    entered.continuation.yield()
+                    await withCheckedContinuation { continuation in
+                        gate.withLock { $0 = continuation }
+                    }
+                    try Task.checkCancellation()
+                }
+                return KillswitchConfig(minimumSupportedVersion: "2.0.0")
+            },
+            loadCached: { nil },
+            saveCached: { _ in },
+            cacheLifetime: .seconds(60)
+        )
+        let controller = KillswitchController(service: service, appVersion: { "1.0.0" }, openURL: { _ in })
+
+        // Idle pre-cancelled call does nothing.
+        let idleTask = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            await controller.fetch(force: true)
+        }
+        await idleTask.value
+        #expect(fetchCount.withLock { $0 } == 0)
+        #expect(controller.isFetching == false)
+
+        // Start a live fetch, then call force fetch from a pre-cancelled task.
+        let liveTask = Task { await controller.fetch(force: true) }
+        var iterator = entered.stream.makeAsyncIterator()
+        _ = await iterator.next()
+        entered.continuation.finish()
+
+        let cancelledForce = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            await controller.fetch(force: true)
+        }
+        await cancelledForce.value
+        #expect(controller.isFetching == true)
+        #expect(fetchCount.withLock { $0 } == 1)
+
+        gate.withLock { $0 }?.resume()
+        await liveTask.value
+        #expect(controller.isFetching == false)
+        #expect(controller.verdict == .blocked(title: nil, message: nil, updateURL: nil))
+    }
 }

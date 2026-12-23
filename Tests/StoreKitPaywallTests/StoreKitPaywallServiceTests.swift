@@ -4067,6 +4067,101 @@ struct StoreKitPaywallServiceTests {
         let seeded = try #require(await iter2.next())
         #expect(seeded.hasPermanentLicense == false)
     }
+
+    #if !os(visionOS)
+    @Test("cancelled purchase after transaction.finish() throws CancellationError and broadcasts entitlement")
+    func cancelledPurchaseAfterFinishStillBroadcasts() async throws {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let finishEntered = AsyncStream<Void>.makeStream()
+        let finishGate = SleepGate()
+        defer {
+            finishEntered.continuation.finish()
+            Task { await finishGate.release() }
+        }
+        let backend = FakeStoreKitBackend(entitlements: [])
+        let tx = StoreKitTransactionRecord(
+            id: 901,
+            productID: "com.example.life",
+            productType: .nonConsumable,
+            purchaseDate: now,
+            finish: {
+                finishEntered.continuation.yield()
+                try? await finishGate.wait()
+            }
+        )
+        await backend.setNextPurchaseOutcome(.success(tx))
+
+        let service = StoreKitPaywallService(
+            configuration: .lifetime(productID: "com.example.life"),
+            backend: backend,
+            now: { now }
+        )
+
+        var iterator = service.customerInfoStream().makeAsyncIterator()
+        let initial = try #require(await iterator.next())
+        #expect(initial.hasPermanentLicense == false)
+
+        let purchaseTask = Task { try await service.purchase("com.example.life") }
+        try await awaitSignal(finishEntered.stream)
+        purchaseTask.cancel()
+        await finishGate.release()
+
+        await #expect(throws: CancellationError.self) {
+            _ = try await purchaseTask.value
+        }
+
+        let unlocked = try #require(await iterator.next())
+        #expect(unlocked.hasPermanentLicense == true)
+    }
+
+    @Test("cancelled purchase raced by clearCache() does not broadcast pre-clear transaction")
+    func cancelledPurchaseWithClearCacheDoesNotBroadcast() async throws {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let finishEntered = AsyncStream<Void>.makeStream()
+        let finishGate = SleepGate()
+        defer {
+            finishEntered.continuation.finish()
+            Task { await finishGate.release() }
+        }
+        let backend = FakeStoreKitBackend(entitlements: [])
+        let tx = StoreKitTransactionRecord(
+            id: 902,
+            productID: "com.example.life",
+            productType: .nonConsumable,
+            purchaseDate: now,
+            finish: {
+                finishEntered.continuation.yield()
+                try? await finishGate.wait()
+            }
+        )
+        await backend.setNextPurchaseOutcome(.success(tx))
+
+        let service = StoreKitPaywallService(
+            configuration: .lifetime(productID: "com.example.life"),
+            backend: backend,
+            now: { now }
+        )
+
+        var iterator = service.customerInfoStream().makeAsyncIterator()
+        let initial = try #require(await iterator.next())
+        #expect(initial.hasPermanentLicense == false)
+
+        let purchaseTask = Task { try await service.purchase("com.example.life") }
+        try await awaitSignal(finishEntered.stream)
+        purchaseTask.cancel()
+        service.clearCache()
+        await finishGate.release()
+
+        await #expect(throws: CancellationError.self) {
+            _ = try await purchaseTask.value
+        }
+
+        // Give any stray reconciliation task a chance to run, then confirm state stayed un-entitled.
+        try await Task.sleep(for: .milliseconds(30))
+        let postClear = try await service.customerInfo()
+        #expect(postClear.hasPermanentLicense == false)
+    }
+    #endif
 }
 
 // MARK: - Test doubles

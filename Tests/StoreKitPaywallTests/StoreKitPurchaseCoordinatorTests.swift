@@ -971,6 +971,68 @@ struct StoreKitPurchaseCoordinatorTests {
         _ = (byID, byProduct)
     }
     #endif
+
+    @Test("stream upgrade from native intro trial to paid dismisses paywall without dismissing paid refreshes")
+    func introTrialToPaidDismissesPaywall() async throws {
+        let streamContinuation = Mutex<AsyncStream<EntitlementSnapshot>.Continuation?>(nil)
+        let service = CoordinatorStreamService(
+            makeStream: {
+                AsyncStream { continuation in
+                    streamContinuation.withLock { $0 = continuation }
+                }
+            }
+        )
+        let controller = PaywallController(service: service, openURL: { _ in })
+        let coordinator = StoreKitPurchaseCoordinator(
+            controller: controller,
+            dismissPaywallOnUnlock: true,
+            loadProducts: { [monthlyProduct, lifetimeProduct] },
+            purchaseProduct: { _ in .userCancelled }
+        )
+        controller.startObserving()
+        for _ in 0..<50 where streamContinuation.withLock({ $0 }) == nil {
+            await Task.yield()
+        }
+        let continuation = try #require(streamContinuation.withLock { $0 })
+
+        // User starts on a native StoreKit intro trial (isPro: true, isPaid: false).
+        let introTrial = EntitlementSnapshot(
+            isPro: true,
+            hasPermanentLicense: false,
+            trial: .active(
+                startedAt: Date(timeIntervalSince1970: 1_700_000_000),
+                expiresAt: Date(timeIntervalSince1970: 1_700_604_800)
+            ),
+            source: .live
+        )
+        continuation.yield(introTrial)
+        for _ in 0..<50 where !controller.isPro {
+            await Task.yield()
+        }
+        controller.request(reason: "lifetime-upgrade")
+        #expect(controller.isPresented == true)
+
+        // Upgrading to a paid lifetime license dismisses the paywall.
+        let paidLifetime = EntitlementSnapshot(isPro: false, hasPermanentLicense: true, source: .live)
+        continuation.yield(paidLifetime)
+        for _ in 0..<50 where !controller.isPaid {
+            await Task.yield()
+        }
+        #expect(controller.isPaid == true)
+        #expect(controller.isPresented == false)
+
+        // Paid -> paid refresh does not dismiss a newly opened paywall.
+        controller.request(reason: "manage")
+        continuation.yield(EntitlementSnapshot(isPro: true, hasPermanentLicense: true, source: .live))
+        for _ in 0..<50 where !controller.isPro {
+            await Task.yield()
+        }
+        #expect(controller.isPresented == true)
+        #expect(coordinator.isPurchasing == false)
+
+        controller.stopObserving()
+        continuation.finish()
+    }
     #endif
 }
 #endif
