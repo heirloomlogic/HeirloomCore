@@ -9,6 +9,7 @@
 
 #if canImport(StoreKit)
 import Foundation
+import KeyValueStorage
 import PaywallCore
 import StoreKit
 import Synchronization
@@ -1033,6 +1034,352 @@ struct StoreKitPurchaseCoordinatorTests {
         controller.stopObserving()
         continuation.finish()
     }
+
+    @Test(
+        "purchase without startObserving persists into ResilientPaywallService cache and hydrates offline cold launch"
+    )
+    func purchaseWithoutObservingPersistsIntoResilientCache() async throws {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let store = InMemoryKeyValueStore()
+        let config = StoreKitPaywallConfiguration.lifetime(productID: lifetimeProduct.id)
+        let backend = PurchaseRecordingBackend(
+            productID: lifetimeProduct.id,
+            purchaseDate: now
+        )
+        let storeKit = StoreKitPaywallService(
+            configuration: config,
+            backend: backend,
+            now: { now }
+        )
+        let resilient = ResilientPaywallService(
+            base: storeKit,
+            store: store,
+            maxAttempts: 1,
+            now: { now }
+        )
+        let controller = PaywallController(
+            service: resilient,
+            hydratedFrom: store,
+            now: now,
+            openURL: { _ in }
+        )
+        let coordinator = StoreKitPurchaseCoordinator(service: storeKit, controller: controller)
+
+        // Intentionally never call controller.startObserving() (onboarding paywall before root .task).
+        #expect(controller.isPaid == false)
+        #expect(ResilientPaywallService.cachedSnapshot(from: store, now: now) == nil)
+
+        let outcome = await coordinator.purchase(lifetimeProduct)
+        let expected = EntitlementSnapshot(isPro: false, hasPermanentLicense: true)
+        #expect(outcome == .purchased(expected))
+        #expect(controller.hasPermanentLicense == true)
+        #expect(controller.isPaid == true)
+
+        // Immediate offline cold launch hydrates the purchased entitlement synchronously from cache.
+        let offlineResilient = ResilientPaywallService(
+            base: FailingCoordinatorPaywallService(),
+            store: store,
+            maxAttempts: 1,
+            now: { now }
+        )
+        let coldController = PaywallController(
+            service: offlineResilient,
+            hydratedFrom: store,
+            now: now,
+            openURL: { _ in }
+        )
+        #expect(coldController.hasPermanentLicense == true)
+        #expect(coldController.isPaid == true)
+        let cachedRead = try await offlineResilient.customerInfo()
+        #expect(cachedRead.hasPermanentLicense == true)
+        #expect(cachedRead.source == .cache)
+
+        // startPurchase(_:) also persists synchronously before its returned task settles.
+        let startStore = InMemoryKeyValueStore()
+        let mockStoreKit = StoreKitPaywallService.mock(
+            configuration: config,
+            products: [lifetimeProduct],
+            isPro: true,
+            hasPermanentLicense: true
+        )
+        let startResilient = ResilientPaywallService(
+            base: mockStoreKit,
+            store: startStore,
+            maxAttempts: 1,
+            now: { now }
+        )
+        let startController = PaywallController(
+            service: startResilient,
+            hydratedFrom: startStore,
+            now: now,
+            openURL: { _ in }
+        )
+        let startCoordinator = StoreKitPurchaseCoordinator(
+            service: mockStoreKit,
+            controller: startController
+        )
+        let startedTask = try #require(startCoordinator.startPurchase(lifetimeProduct))
+        let startOutcome = await startedTask.value
+        #expect(startOutcome == .purchased(EntitlementSnapshot(isPro: true, hasPermanentLicense: true)))
+        let hydratedStart = ResilientPaywallService.cachedSnapshot(from: startStore, now: now)
+        #expect(hydratedStart?.hasPermanentLicense == true)
+        #expect(hydratedStart?.isPro == true)
+    }
+
+    @Test(
+        "purchase persists synchronously while startObserving is active even when stream only delivered earlier free"
+    )
+    func purchasePersistsSynchronouslyBeforeStreamHopAndOverwritesMidPurchaseFreeStream() async throws {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let store = InMemoryKeyValueStore()
+        let purchaseGate = CoordinatorTestGate()
+        let streamHolder = Mutex<AsyncStream<EntitlementSnapshot>.Continuation?>(nil)
+        let base = CoordinatorStreamService(
+            onCustomerInfo: { throw SampleFailureError(text: "offline") },
+            makeStream: {
+                AsyncStream { continuation in
+                    streamHolder.withLock { $0 = continuation }
+                }
+            }
+        )
+        let resilient = ResilientPaywallService(
+            base: base,
+            store: store,
+            maxAttempts: 1,
+            now: { now }
+        )
+        let controller = PaywallController(
+            service: resilient,
+            hydratedFrom: store,
+            now: now,
+            openURL: { _ in }
+        )
+        let paid = EntitlementSnapshot(isPro: true, hasPermanentLicense: true)
+        let coordinator = StoreKitPurchaseCoordinator(
+            controller: controller,
+            loadProducts: { [lifetimeProduct] },
+            purchaseProduct: { _ in
+                await purchaseGate.wait()
+                return .purchased(paid)
+            }
+        )
+
+        controller.startObserving()
+        let streamDeadline = ContinuousClock.now + .seconds(5)
+        while streamHolder.withLock({ $0 }) == nil {
+            try #require(ContinuousClock.now < streamDeadline, "Timed out waiting for stream attachment")
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        let continuation = try #require(streamHolder.withLock { $0 })
+
+        let purchaseTask = Task { await coordinator.purchase(lifetimeProduct) }
+        await purchaseGate.waitUntilParked()
+
+        // An initial live .free snapshot arrives on the stream while the purchase sheet is open.
+        continuation.yield(EntitlementSnapshot(isPro: false, hasPermanentLicense: false, source: .live))
+        let cacheDeadline = ContinuousClock.now + .seconds(5)
+        while ResilientPaywallService.cachedSnapshot(from: store, now: now) == nil {
+            try #require(ContinuousClock.now < cacheDeadline, "Timed out waiting for stream cache write")
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        #expect(ResilientPaywallService.cachedSnapshot(from: store, now: now)?.isPaid == false)
+
+        // Purchase finishes; we intentionally do not yield paid on the stream (simulating termination before stream hop).
+        await purchaseGate.release()
+        let outcome = await purchaseTask.value
+        #expect(outcome == .purchased(paid))
+        #expect(controller.hasPermanentLicense == true)
+
+        // Cache is already updated synchronously on return from purchase().
+        let coldController = PaywallController(
+            service: ResilientPaywallService(
+                base: FailingCoordinatorPaywallService(),
+                store: store,
+                maxAttempts: 1,
+                now: { now }
+            ),
+            hydratedFrom: store,
+            now: now,
+            openURL: { _ in }
+        )
+        #expect(coldController.hasPermanentLicense == true)
+        #expect(coldController.isPro == true)
+
+        controller.stopObserving()
+        continuation.finish()
+    }
+
+    @Test("clearCache mid-purchase prevents pre-clear entitlement resurrection while post-clear purchase persists")
+    func clearCacheMidPurchasePreventsResurrectionAndAllowsPostClearPurchase() async throws {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let store = InMemoryKeyValueStore()
+        let gate1 = CoordinatorTestGate()
+        let purchaseCalls = Mutex(0)
+        let resilient = ResilientPaywallService(
+            base: FailingCoordinatorPaywallService(),
+            store: store,
+            maxAttempts: 1,
+            now: { now }
+        )
+        let controller = PaywallController(
+            service: resilient,
+            hydratedFrom: store,
+            now: now,
+            openURL: { _ in }
+        )
+        let preClearPaid = EntitlementSnapshot(isPro: true, hasPermanentLicense: true)
+        let postClearSub = EntitlementSnapshot(isPro: true, hasPermanentLicense: false)
+        let coordinator = StoreKitPurchaseCoordinator(
+            controller: controller,
+            loadProducts: { [lifetimeProduct, monthlyProduct] },
+            purchaseProduct: { _ in
+                let call = purchaseCalls.withLock { count -> Int in
+                    count += 1
+                    return count
+                }
+                if call == 1 {
+                    await gate1.wait()
+                    return .purchased(preClearPaid)
+                }
+                return .purchased(postClearSub)
+            }
+        )
+
+        // 1. Direct resilient.clearCache() mid-purchase blocks resurrection into Keychain and keeps memory aligned.
+        controller.request(reason: "upgrade")
+        let stalePurchase = Task { await coordinator.purchase(lifetimeProduct) }
+        await gate1.waitUntilParked()
+        #expect(resilient.clearCache() == true)
+
+        await gate1.release()
+        let staleOutcome = await stalePurchase.value
+        #expect(staleOutcome == nil)
+        #expect(controller.snapshot == .free)
+        #expect(controller.isPresented == true)
+        #expect(controller.isPurchasing == false)
+        #expect(coordinator.purchasingProductID == nil)
+        #expect(ResilientPaywallService.cachedSnapshot(from: store, now: now) == nil)
+
+        // 2. A fresh post-clear purchase (while streamFenced was true) persists and updates memory cleanly.
+        let freshOutcome = await coordinator.purchase(monthlyProduct)
+        #expect(freshOutcome == .purchased(postClearSub))
+        #expect(controller.isPro == true)
+        #expect(controller.hasPermanentLicense == false)
+        #expect(controller.isPresented == false)
+        let cachedAfterFresh = ResilientPaywallService.cachedSnapshot(from: store, now: now)
+        #expect(cachedAfterFresh?.isPro == true)
+        #expect(cachedAfterFresh?.hasPermanentLicense == false)
+
+        // 3. startPurchase followed by direct clearCache before execution skips invoking purchaseProduct.
+        let beforeSkippedCount = purchaseCalls.withLock { $0 }
+        let skippedTask = try #require(coordinator.startPurchase(monthlyProduct))
+        #expect(resilient.clearCache() == true)
+        let skippedOutcome = await skippedTask.value
+        #expect(skippedOutcome == nil)
+        #expect(purchaseCalls.withLock { $0 } == beforeSkippedCount)
+        #expect(ResilientPaywallService.cachedSnapshot(from: store, now: now) == nil)
+        #expect(controller.isPurchasing == false)
+    }
+
+    @Test("purchase completed just as caller task cancels still persists into ResilientPaywallService cache")
+    func purchaseCompletedAsCallerCancelsStillPersists() async throws {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let store = InMemoryKeyValueStore()
+        let gate = CoordinatorTestGate()
+        let paid = EntitlementSnapshot(isPro: true, hasPermanentLicense: true)
+        let resilient = ResilientPaywallService(
+            base: FailingCoordinatorPaywallService(),
+            store: store,
+            maxAttempts: 1,
+            now: { now }
+        )
+        let controller = PaywallController(
+            service: resilient,
+            hydratedFrom: store,
+            now: now,
+            openURL: { _ in }
+        )
+        let coordinator = StoreKitPurchaseCoordinator(
+            controller: controller,
+            loadProducts: { [lifetimeProduct] },
+            purchaseProduct: { _ in
+                await gate.wait()
+                return .purchased(paid)
+            }
+        )
+
+        let task = Task { await coordinator.purchase(lifetimeProduct) }
+        await gate.waitUntilParked()
+        task.cancel()
+        await gate.release()
+
+        let outcome = await task.value
+        #expect(outcome == .purchased(paid))
+        #expect(controller.hasPermanentLicense == true)
+        let cached = ResilientPaywallService.cachedSnapshot(from: store, now: now)
+        #expect(cached?.hasPermanentLicense == true)
+        #expect(cached?.isPro == true)
+    }
     #endif
+}
+
+private struct FailingCoordinatorPaywallService: PaywallService {
+    func customerInfo() async throws -> EntitlementSnapshot {
+        throw SampleFailureError(text: "offline")
+    }
+
+    func customerInfoStream() -> AsyncStream<EntitlementSnapshot> {
+        AsyncStream { $0.finish() }
+    }
+
+    func restorePurchases() async throws -> EntitlementSnapshot {
+        throw SampleFailureError(text: "offline")
+    }
+}
+
+private actor PurchaseRecordingBackend: StoreKitBackend {
+    private let productID: String
+    private let purchaseDate: Date
+    private var purchased: [StoreKitTransactionRecord] = []
+
+    init(productID: String, purchaseDate: Date) {
+        self.productID = productID
+        self.purchaseDate = purchaseDate
+    }
+
+    func currentEntitlements() async -> [StoreKitTransactionRecord] { purchased }
+    nonisolated func transactionUpdates() -> AsyncStream<StoreKitTransactionRecord> { AsyncStream { $0.finish() } }
+    func appTransaction() async -> StoreKitAppTransactionInfo? { nil }
+    func isInBillingGracePeriod(
+        for productIDs: Set<String>,
+        groupIDs: Set<String>,
+        now: Date
+    ) async throws -> Bool { false }
+    func products(for ids: Set<String>) async throws -> [StoreKitProductMetadata] { [] }
+    #if !os(visionOS)
+    func purchase(productID: String) async throws -> StoreKitBackendPurchaseOutcome {
+        let tx = StoreKitTransactionRecord(
+            id: 42,
+            productID: productID,
+            productType: .nonConsumable,
+            purchaseDate: purchaseDate
+        )
+        purchased = [tx]
+        return .success(tx)
+    }
+    #endif
+    #if canImport(UIKit) && !os(watchOS)
+    func purchase(productID: String, confirmIn scene: UIScene) async throws -> StoreKitBackendPurchaseOutcome {
+        let tx = StoreKitTransactionRecord(
+            id: 42,
+            productID: productID,
+            productType: .nonConsumable,
+            purchaseDate: purchaseDate
+        )
+        purchased = [tx]
+        return .success(tx)
+    }
+    #endif
+    func sync() async throws {}
 }
 #endif

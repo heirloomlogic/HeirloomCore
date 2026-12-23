@@ -940,6 +940,223 @@ struct ResilientPaywallServiceTests {
             #expect(error == .superseded)
         }
     }
+
+    // MARK: recordEntitlement (purchase cache persistence)
+
+    @Test("recordEntitlement enforces clearCache epoch fences, ignores non-live sources, and unfences new streams")
+    func recordEntitlementEpochFencingAndStreamUnfencing() async throws {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let store = LockableKeyValueStore()
+        let streamContinuations = Mutex<[AsyncStream<EntitlementSnapshot>.Continuation]>([])
+        let base = MultiStreamPaywallService {
+            AsyncStream { continuation in
+                streamContinuations.withLock { $0.append(continuation) }
+            }
+        }
+        let service = ResilientPaywallService(
+            base: base,
+            store: store,
+            maxAttempts: 1,
+            now: { now }
+        )
+
+        // Open stream 1 before clearCache (openedEpoch = 0).
+        var iter1 = service.customerInfoStream().makeAsyncIterator()
+        try await waitUntil { streamContinuations.withLock { $0.count } >= 1 }
+
+        let preClearFence = service.captureCacheFence()
+        #expect(service.isCacheFenceCurrent(preClearFence) == true)
+
+        // Non-live snapshots do not populate the cache.
+        #expect(service.recordEntitlement(EntitlementSnapshot(isPro: true, source: .cache), fence: preClearFence))
+        #expect(store.value(.lastKnownEntitlement) == nil)
+        #expect(service.recordEntitlement(EntitlementSnapshot(isPro: true, source: .cacheSeed), fence: preClearFence))
+        #expect(store.value(.lastKnownEntitlement) == nil)
+
+        // Live snapshot persists synchronously under matching fence.
+        let paid = EntitlementSnapshot(isPro: true, hasPermanentLicense: true)
+        #expect(service.recordEntitlement(paid, fence: preClearFence) == true)
+        #expect(store.value(.lastKnownEntitlement)?.hasSameEntitlement(as: CachedEntitlement(paid)) == true)
+
+        // Locked clearCache invalidates preClearFence and preserves pending .clear even if stale purchase arrives.
+        store.isLocked = true
+        #expect(service.clearCache() == false)
+        #expect(service.isCacheFenceCurrent(preClearFence) == false)
+        #expect(service.recordEntitlement(paid, fence: preClearFence) == false)
+
+        store.isLocked = false
+        await #expect(throws: (any Error).self) {
+            _ = try await service.customerInfo()
+        }
+        #expect(store.value(.lastKnownEntitlement) == nil)
+
+        // Open stream 2 after clearCache (openedEpoch = 1, still streamFenced until fresh live write).
+        var iter2 = service.customerInfoStream().makeAsyncIterator()
+        try await waitUntil { streamContinuations.withLock { $0.count } >= 2 }
+
+        // A non-live snapshot under postClearFence must not unfence stream 2.
+        let postClearFence = service.captureCacheFence()
+        #expect(service.isCacheFenceCurrent(postClearFence) == true)
+        #expect(service.recordEntitlement(EntitlementSnapshot(isPro: true, source: .cache), fence: postClearFence))
+        let continuations = streamContinuations.withLock { $0 }
+        continuations[1].yield(EntitlementSnapshot(isPro: true, source: .live))
+        #expect(await iter2.next() == EntitlementSnapshot(isPro: true, source: .live))
+        #expect(store.value(.lastKnownEntitlement) == nil)
+
+        // A live post-clear purchase persists and unfences stream 2, while pre-clear stream 1 stays fenced.
+        let postClearPaid = EntitlementSnapshot(isPro: true, hasPermanentLicense: false)
+        #expect(service.recordEntitlement(postClearPaid, fence: postClearFence) == true)
+        #expect(store.value(.lastKnownEntitlement)?.hasSameEntitlement(as: CachedEntitlement(postClearPaid)) == true)
+
+        // Pre-clear stream 1 cannot overwrite the post-clear purchase.
+        continuations[0].yield(EntitlementSnapshot(isPro: false, hasPermanentLicense: false, source: .live))
+        #expect(await iter1.next() == EntitlementSnapshot(isPro: false, hasPermanentLicense: false, source: .live))
+        #expect(store.value(.lastKnownEntitlement)?.hasSameEntitlement(as: CachedEntitlement(postClearPaid)) == true)
+
+        // Post-clear stream 2 is unfenced and can persist subsequent live updates.
+        let upgraded = EntitlementSnapshot(isPro: true, hasPermanentLicense: true, source: .live)
+        continuations[1].yield(upgraded)
+        #expect(await iter2.next() == upgraded)
+        #expect(store.value(.lastKnownEntitlement)?.hasSameEntitlement(as: CachedEntitlement(upgraded)) == true)
+
+        for continuation in continuations {
+            continuation.finish()
+        }
+    }
+
+    @Test("recordEntitlement supersedes older in-flight reads and restores and reconciles locked writes")
+    func recordEntitlementSupersedesInFlightReadsAndRestoresAndReconcilesLockedStore() async throws {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let store = LockableKeyValueStore()
+        let base = GatedReadAndRestoreService()
+        defer { Task { await base.releaseAll() } }
+        let service = ResilientPaywallService(
+            base: base,
+            store: store,
+            maxAttempts: 1,
+            now: { now }
+        )
+
+        // Start a slow customerInfo() and restorePurchases() before the purchase completes.
+        let staleRead = Task { try await service.customerInfo() }
+        let staleRestore = Task { try await service.restorePurchases() }
+        try await base.waitForBoth()
+
+        // Purchase completes while store is locked; pendingSync queues the write.
+        let fence = service.captureCacheFence()
+        let paid = EntitlementSnapshot(isPro: true, hasPermanentLicense: true)
+        store.isLocked = true
+        #expect(service.recordEntitlement(paid, fence: fence) == true)
+
+        // Releasing stale .free read and restore must not clobber the persisted purchase.
+        await base.finishAll(snapshot: .free)
+        let readResult = try await staleRead.value
+        let restoreResult = try await staleRestore.value
+        #expect(readResult.hasPermanentLicense == true)
+        #expect(readResult.source == .cache)
+        #expect(restoreResult.hasPermanentLicense == true)
+        #expect(restoreResult.source == .cache)
+
+        // Once unlocked, offline read reconciles the pending purchase write into the store.
+        store.isLocked = false
+        let reconciled = try await service.customerInfo()
+        #expect(reconciled.hasPermanentLicense == true)
+        #expect(store.value(.lastKnownEntitlement)?.hasSameEntitlement(as: CachedEntitlement(paid)) == true)
+    }
+}
+
+private func waitUntil(
+    timeout: Duration = .seconds(5),
+    _ condition: () -> Bool
+) async throws {
+    let deadline = ContinuousClock.now + timeout
+    while !condition() {
+        try #require(ContinuousClock.now < deadline, "Timed out waiting for condition")
+        try await Task.sleep(for: .milliseconds(2))
+    }
+}
+
+private struct MultiStreamPaywallService: PaywallService {
+    let makeStream: @Sendable () -> AsyncStream<EntitlementSnapshot>
+    func customerInfo() async throws -> EntitlementSnapshot { throw TestError.boom }
+    func customerInfoStream() -> AsyncStream<EntitlementSnapshot> { makeStream() }
+    func restorePurchases() async throws -> EntitlementSnapshot { throw TestError.boom }
+}
+
+private actor GatedReadAndRestoreService: PaywallService {
+    private var readContinuation: CheckedContinuation<EntitlementSnapshot, any Error>?
+    private var restoreContinuation: CheckedContinuation<EntitlementSnapshot, any Error>?
+    private var bothWaiter: CheckedContinuation<Void, any Error>?
+    private var released = false
+
+    func customerInfo() async throws -> EntitlementSnapshot {
+        if released { throw TestError.boom }
+        return try await withCheckedThrowingContinuation { continuation in
+            if released {
+                continuation.resume(throwing: TestError.boom)
+                return
+            }
+            readContinuation = continuation
+            resumeWaiterIfReady()
+        }
+    }
+
+    nonisolated func customerInfoStream() -> AsyncStream<EntitlementSnapshot> {
+        AsyncStream { $0.finish() }
+    }
+
+    func restorePurchases() async throws -> EntitlementSnapshot {
+        if released { throw TestError.boom }
+        return try await withCheckedThrowingContinuation { continuation in
+            if released {
+                continuation.resume(throwing: TestError.boom)
+                return
+            }
+            restoreContinuation = continuation
+            resumeWaiterIfReady()
+        }
+    }
+
+    func waitForBoth() async throws {
+        if readContinuation != nil, restoreContinuation != nil { return }
+        if released { throw CancellationError() }
+        try await withCheckedThrowingContinuation { continuation in
+            if readContinuation != nil, restoreContinuation != nil {
+                continuation.resume()
+            } else if released {
+                continuation.resume(throwing: CancellationError())
+            } else {
+                bothWaiter = continuation
+            }
+        }
+    }
+
+    func finishAll(snapshot: EntitlementSnapshot) {
+        released = true
+        readContinuation?.resume(returning: snapshot)
+        readContinuation = nil
+        restoreContinuation?.resume(returning: snapshot)
+        restoreContinuation = nil
+        bothWaiter?.resume()
+        bothWaiter = nil
+    }
+
+    func releaseAll() {
+        released = true
+        readContinuation?.resume(throwing: CancellationError())
+        readContinuation = nil
+        restoreContinuation?.resume(throwing: CancellationError())
+        restoreContinuation = nil
+        bothWaiter?.resume(throwing: CancellationError())
+        bothWaiter = nil
+    }
+
+    private func resumeWaiterIfReady() {
+        if readContinuation != nil, restoreContinuation != nil {
+            bothWaiter?.resume()
+            bothWaiter = nil
+        }
+    }
 }
 
 // MARK: - Test fixtures

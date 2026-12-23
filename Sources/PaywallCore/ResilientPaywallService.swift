@@ -174,7 +174,7 @@ extension KVKey where Value == CachedEntitlement {
 ///
 /// Back the cache with `KeychainKeyValueStore` rather than `UserDefaults` so
 /// cached entitlements are stored encrypted outside user-editable plists.
-public struct ResilientPaywallService: PaywallService, RedeemableProductIDProvider {
+public struct ResilientPaywallService: PaywallService, RedeemableProductIDProvider, EntitlementCacheRecording {
     private let base: any PaywallService
     private let store: any SecureKeyValueStore
     private let maxAttempts: Int
@@ -187,6 +187,22 @@ public struct ResilientPaywallService: PaywallService, RedeemableProductIDProvid
 
     package var configuredProductIDs: Set<String>? {
         (base as? any RedeemableProductIDProvider)?.configuredProductIDs
+    }
+
+    package func captureCacheFence() -> EntitlementCacheFence {
+        EntitlementCacheFence(epoch: ordering.state.withLock { $0.epoch })
+    }
+
+    package func isCacheFenceCurrent(_ fence: EntitlementCacheFence) -> Bool {
+        ordering.state.withLock { $0.epoch == fence.epoch }
+    }
+
+    @discardableResult
+    package func recordEntitlement(
+        _ snapshot: EntitlementSnapshot,
+        fence: EntitlementCacheFence
+    ) -> Bool {
+        persist(snapshot, by: .purchase(epoch: fence.epoch))
     }
 
     /// Creates a resilient decorator around `base`, persisting last-known-good
@@ -425,6 +441,7 @@ public struct ResilientPaywallService: PaywallService, RedeemableProductIDProvid
     private enum CacheWriter {
         case read(UInt64)
         case restore(epoch: UInt64, started: UInt64)
+        case purchase(epoch: UInt64)
     }
 
     private func persistStream(
@@ -451,12 +468,15 @@ public struct ResilientPaywallService: PaywallService, RedeemableProductIDProvid
 
     private func persist(_ snapshot: EntitlementSnapshot, by writer: CacheWriter) -> Bool {
         ordering.state.withLock { state in
-            guard !Task.isCancelled else { return false }
             switch writer {
             case .read(let generation):
-                guard generation >= state.accepted else { return false }
+                guard !Task.isCancelled, generation >= state.accepted else { return false }
             case .restore(let epoch, let started):
-                guard epoch == state.epoch, state.lastStreamWrite < started else { return false }
+                guard !Task.isCancelled, epoch == state.epoch, state.lastStreamWrite < started else {
+                    return false
+                }
+            case .purchase(let epoch):
+                guard epoch == state.epoch else { return false }
             }
             guard snapshot.source == .live else { return true }
             let wasFenced = state.streamFenced
@@ -466,6 +486,10 @@ public struct ResilientPaywallService: PaywallService, RedeemableProductIDProvid
             case .restore:
                 state.sequence += 1
                 state.accepted = state.sequence
+            case .purchase:
+                state.sequence += 1
+                state.accepted = state.sequence
+                state.lastStreamWrite = state.sequence
             }
             if wasFenced {
                 state.streamFenced = false

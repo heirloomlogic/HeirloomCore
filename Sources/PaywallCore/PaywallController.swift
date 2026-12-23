@@ -101,6 +101,7 @@ public final class PaywallController {
     }
 
     private let service: any PaywallService
+    private let cacheRecorder: (any EntitlementCacheRecording)?
     private let openURL: @MainActor (URL) async -> Bool
     package let hasCustomURLOpener: Bool
     private let notificationCenter: NotificationCenter
@@ -108,8 +109,13 @@ public final class PaywallController {
     private let tasks = PaywallTaskRegistry()
     private var nextRedemptionToken: UInt64 = 0
     private var activeRedemptionTokens: Set<RedemptionToken> = []
+    private struct ActivePurchase {
+        let token: PurchaseToken
+        let cacheFence: EntitlementCacheFence?
+    }
+
     private var nextPurchaseToken: UInt64 = 0
-    private var activePurchaseToken: PurchaseToken?
+    private var activePurchase: ActivePurchase?
     private var snapshotObservers: [UUID: @MainActor (EntitlementSnapshot, EntitlementSnapshot) -> Void] = [:]
     private var resetObservers: [UUID: @MainActor () -> Void] = [:]
     #if (os(macOS) && canImport(AppKit)) || ((os(iOS) || os(visionOS)) && canImport(UIKit))
@@ -168,6 +174,7 @@ public final class PaywallController {
         notificationCenter: NotificationCenter
     ) {
         self.service = service
+        self.cacheRecorder = service as? any EntitlementCacheRecording
         self.snapshot = initialSnapshot
         self.hasCustomURLOpener = openURL != nil
         self.openURL = openURL ?? Self.defaultOpenURL
@@ -404,12 +411,15 @@ public final class PaywallController {
     }
 
     package func beginPurchasing() -> PurchaseToken? {
-        guard activePurchaseToken == nil, !isRedeemingCode, !requests.isRestoring else {
+        guard activePurchase == nil, !isRedeemingCode, !requests.isRestoring else {
             return nil
         }
         nextPurchaseToken &+= 1
         let token = PurchaseToken(rawValue: nextPurchaseToken)
-        activePurchaseToken = token
+        activePurchase = ActivePurchase(
+            token: token,
+            cacheFence: cacheRecorder?.captureCacheFence()
+        )
         isPurchasing = true
         syncBusyState()
         return token
@@ -417,25 +427,45 @@ public final class PaywallController {
 
     @discardableResult
     package func endPurchasing(_ token: PurchaseToken) -> Bool {
-        guard activePurchaseToken == token else { return false }
-        activePurchaseToken = nil
+        guard activePurchase?.token == token else { return false }
+        activePurchase = nil
         isPurchasing = false
         syncBusyState()
         return true
     }
 
     package func isActivePurchase(_ token: PurchaseToken) -> Bool {
-        activePurchaseToken == token
+        guard let activePurchase, activePurchase.token == token else { return false }
+        guard let cacheFence = activePurchase.cacheFence, let cacheRecorder else { return true }
+        return cacheRecorder.isCacheFenceCurrent(cacheFence)
     }
 
+    @discardableResult
     package func applyPurchasedSnapshot(
         _ nextSnapshot: EntitlementSnapshot,
+        for token: PurchaseToken? = nil,
         dismissIfUnlocked: Bool = false
-    ) {
+    ) -> Bool {
+        let fence: EntitlementCacheFence?
+        if let token {
+            guard let activePurchase, activePurchase.token == token else { return false }
+            fence = activePurchase.cacheFence
+        } else {
+            fence = activePurchase?.cacheFence
+        }
+
+        if let cacheRecorder {
+            let resolvedFence = fence ?? cacheRecorder.captureCacheFence()
+            guard cacheRecorder.recordEntitlement(nextSnapshot, fence: resolvedFence) else {
+                return false
+            }
+        }
+
         applyResolvedSnapshot(nextSnapshot)
         if dismissIfUnlocked, nextSnapshot.isPaid || nextSnapshot.isPro, requestedReason != nil {
             requestedReason = nil
         }
+        return true
     }
 
     @discardableResult
@@ -527,7 +557,7 @@ public final class PaywallController {
         tasks.cancelAll()
         requests.reset()
         activeRedemptionTokens.removeAll()
-        activePurchaseToken = nil
+        activePurchase = nil
         snapshot = .free
         isLoading = false
         isRestoring = false
