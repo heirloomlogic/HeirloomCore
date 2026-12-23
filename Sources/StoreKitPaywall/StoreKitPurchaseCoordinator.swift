@@ -398,9 +398,11 @@ public final class StoreKitPurchaseCoordinator {
     /// Runs a single-flight StoreKit purchase for `productID`, coordinating
     /// busy state, notices, and entitlement updates with ``controller``.
     ///
-    /// Returns `nil` immediately without starting a purchase when another
-    /// purchase, offer-code redemption, or restore is already active on
-    /// ``controller``.
+    /// Clears ``notice`` and ``PaywallCore/PaywallController/error`` once
+    /// purchasing begins. Returns `nil` immediately without clearing
+    /// ``notice`` or ``PaywallCore/PaywallController/error`` or starting a
+    /// purchase when the current task is cancelled or another purchase,
+    /// offer-code redemption, or restore is already active on ``controller``.
     ///
     /// - Parameter productID: Configured StoreKit product identifier to buy.
     /// - Returns: The ``StoreKitPurchaseResult`` on `.purchased`, `.pending`,
@@ -438,10 +440,11 @@ public final class StoreKitPurchaseCoordinator {
     /// Sets ``isPurchasing``, ``purchasingProductID``, ``isBusy``,
     /// ``PaywallCore/PaywallController/isPurchasing``, and
     /// ``PaywallCore/PaywallController/isBusy`` synchronously and clears
-    /// ``notice`` before returning the launched `Task`. Returns `nil`
-    /// immediately without starting a purchase when the current task is
-    /// cancelled or another purchase, offer-code redemption, or restore is
-    /// already active on ``controller``.
+    /// ``notice`` and ``PaywallCore/PaywallController/error`` before returning
+    /// the launched `Task`. Returns `nil` immediately without clearing
+    /// ``notice`` or ``PaywallCore/PaywallController/error`` or starting a
+    /// purchase when the current task is cancelled or another purchase,
+    /// offer-code redemption, or restore is already active on ``controller``.
     ///
     /// - Parameter productID: Configured StoreKit product identifier to buy.
     /// - Returns: The launched purchase task, or `nil` when rejected by
@@ -475,6 +478,12 @@ public final class StoreKitPurchaseCoordinator {
     /// Runs a single-flight StoreKit purchase for `productID` confirmed in
     /// `scene`, coordinating busy state, notices, and entitlement updates with
     /// ``controller``.
+    ///
+    /// Clears ``notice`` and ``PaywallCore/PaywallController/error`` once
+    /// purchasing begins. Returns `nil` immediately without clearing
+    /// ``notice`` or ``PaywallCore/PaywallController/error`` or starting a
+    /// purchase when the current task is cancelled or another purchase,
+    /// offer-code redemption, or restore is already active on ``controller``.
     ///
     /// - Parameters:
     ///   - productID: Configured StoreKit product identifier to buy.
@@ -510,6 +519,13 @@ public final class StoreKitPurchaseCoordinator {
     /// purchase task for `productID` confirmed in `scene`, closing the
     /// single-turn `MainActor` window before an `async`
     /// ``purchase(_:confirmIn:)`` task begins executing.
+    ///
+    /// Clears ``notice`` and ``PaywallCore/PaywallController/error`` before
+    /// returning the launched `Task`. Returns `nil` immediately without
+    /// clearing ``notice`` or ``PaywallCore/PaywallController/error`` or
+    /// starting a purchase when the current task is cancelled or another
+    /// purchase, offer-code redemption, or restore is already active on
+    /// ``controller``.
     ///
     /// - Parameters:
     ///   - productID: Configured StoreKit product identifier to buy.

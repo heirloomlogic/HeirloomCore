@@ -1320,6 +1320,186 @@ struct StoreKitPurchaseCoordinatorTests {
         #expect(cached?.hasPermanentLicense == true)
         #expect(cached?.isPro == true)
     }
+
+    enum PurchaseErrorClearingOutcome: Sendable, CustomTestStringConvertible {
+        case pending
+        case userCancelled
+        case failed
+        case purchased
+
+        var testDescription: String {
+            switch self {
+            case .pending: "pending"
+            case .userCancelled: "userCancelled"
+            case .failed: "failed"
+            case .purchased: "purchased"
+            }
+        }
+    }
+
+    @Test(
+        "purchase clears prior controller error synchronously on start and keeps it cleared across outcomes",
+        arguments: [
+            PurchaseErrorClearingOutcome.pending,
+            .userCancelled,
+            .failed,
+            .purchased,
+        ]
+    )
+    func purchaseClearsPriorControllerErrorAcrossOutcomes(
+        outcomeKind: PurchaseErrorClearingOutcome
+    ) async throws {
+        let purchaseGate = CoordinatorTestGate()
+        let service = CoordinatorStreamService(
+            onCustomerInfo: { throw SampleFailureError(text: "refresh failed") },
+            onRestore: { throw SampleFailureError(text: "restore failed") }
+        )
+        let controller = PaywallController(service: service, openURL: { _ in })
+        let coordinator = StoreKitPurchaseCoordinator(
+            controller: controller,
+            loadProducts: { [lifetimeProduct] },
+            purchaseProduct: { _ in
+                await purchaseGate.wait()
+                switch outcomeKind {
+                case .pending:
+                    return .pending
+                case .userCancelled:
+                    return .userCancelled
+                case .failed:
+                    throw SampleFailureError(text: "purchase failed")
+                case .purchased:
+                    return .purchased(EntitlementSnapshot(isPro: true, hasPermanentLicense: true))
+                }
+            }
+        )
+
+        await controller.restore()
+        #expect(controller.error == "restore failed")
+
+        let purchaseTask = Task { await coordinator.purchase(lifetimeProduct) }
+        await purchaseGate.waitUntilParked()
+        #expect(controller.isPurchasing == true)
+        #expect(controller.error == nil)
+
+        await purchaseGate.release()
+        let result = await purchaseTask.value
+        #expect(controller.error == nil)
+        switch outcomeKind {
+        case .pending:
+            #expect(result == .pending)
+            #expect(coordinator.notice == .pendingApproval)
+        case .userCancelled:
+            #expect(result == .userCancelled)
+            #expect(coordinator.notice == nil)
+        case .failed:
+            #expect(result == nil)
+            #expect(coordinator.notice == .failed("purchase failed"))
+        case .purchased:
+            #expect(result == .purchased(EntitlementSnapshot(isPro: true, hasPermanentLicense: true)))
+            #expect(coordinator.notice == nil)
+        }
+    }
+
+    @Test("startPurchase clears controller error synchronously before its task runs and rejected calls preserve error")
+    func startPurchaseClearsErrorSynchronouslyAndRejectedPurchasesPreserveError() async throws {
+        let purchaseGate = CoordinatorTestGate()
+        let restoreGate = CoordinatorTestGate()
+        let purchaseCalls = Mutex(0)
+        let service = CoordinatorStreamService(
+            onCustomerInfo: { throw SampleFailureError(text: "refresh failed") },
+            onRestore: {
+                await restoreGate.wait()
+                throw SampleFailureError(text: "restore failed")
+            }
+        )
+        let controller = PaywallController(service: service, openURL: { _ in })
+        let coordinator = StoreKitPurchaseCoordinator(
+            controller: controller,
+            loadProducts: { [lifetimeProduct, monthlyProduct] },
+            purchaseProduct: { _ in
+                purchaseCalls.withLock { $0 += 1 }
+                await purchaseGate.wait()
+                return .pending
+            }
+        )
+
+        // 1. Pre-cancelled purchase(_:) and startPurchase(_:) preserve controller.error.
+        await controller.refresh()
+        #expect(controller.error == "refresh failed")
+
+        let preCancelledPurchase = await Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await coordinator.purchase(lifetimeProduct)
+        }.value
+        #expect(preCancelledPurchase == nil)
+        #expect(controller.error == "refresh failed")
+        #expect(purchaseCalls.withLock { $0 } == 0)
+
+        let preCancelledStart = await Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return coordinator.startPurchase(lifetimeProduct)
+        }.value
+        #expect(preCancelledStart == nil)
+        #expect(controller.error == "refresh failed")
+        #expect(purchaseCalls.withLock { $0 } == 0)
+
+        // 2. Rejected by active offer-code redemption preserves controller.error.
+        let redeemToken = controller.beginRedeemingCode()
+        #expect(await coordinator.purchase(lifetimeProduct) == nil)
+        #expect(coordinator.startPurchase(lifetimeProduct) == nil)
+        #expect(controller.error == "refresh failed")
+        #expect(purchaseCalls.withLock { $0 } == 0)
+        controller.endRedeemingCode(redeemToken)
+
+        // 3. Rejected by active restore preserves controller.error.
+        let restoreTask = Task { await controller.restore() }
+        await restoreGate.waitUntilParked()
+        await controller.refresh()
+        #expect(controller.error == "refresh failed")
+        #expect(await coordinator.purchase(lifetimeProduct) == nil)
+        #expect(coordinator.startPurchase(lifetimeProduct) == nil)
+        #expect(controller.error == "refresh failed")
+        #expect(purchaseCalls.withLock { $0 } == 0)
+
+        await restoreGate.release()
+        await restoreTask.value
+        #expect(controller.error == "restore failed")
+
+        // 4. startPurchase(_:) clears controller.error synchronously before the returned task executes.
+        let startedTask = try #require(coordinator.startPurchase(lifetimeProduct))
+        #expect(controller.isPurchasing == true)
+        #expect(controller.error == nil)
+        #expect(purchaseCalls.withLock { $0 } == 0)
+
+        // 5. Rejected by active purchase preserves a newly surfaced refresh error.
+        await purchaseGate.waitUntilParked()
+        await controller.refresh()
+        #expect(controller.error == "refresh failed")
+        #expect(await coordinator.purchase(monthlyProduct) == nil)
+        #expect(coordinator.startPurchase(monthlyProduct) == nil)
+        #expect(controller.error == "refresh failed")
+        #expect(purchaseCalls.withLock { $0 } == 1)
+
+        await purchaseGate.release()
+        #expect(await startedTask.value == .pending)
+        #expect(controller.isPurchasing == false)
+        #expect(controller.error == "refresh failed")
+
+        // 6. Cancelling a started purchase before its task runs keeps the error cleared without calling purchaseProduct.
+        let cancelledStart = try #require(coordinator.startPurchase(lifetimeProduct))
+        #expect(controller.error == nil)
+        cancelledStart.cancel()
+        #expect(await cancelledStart.value == nil)
+        #expect(controller.error == nil)
+        #expect(purchaseCalls.withLock { $0 } == 1)
+
+        // 7. A failed refresh error is also cleared by purchase(_:).
+        await controller.refresh()
+        #expect(controller.error == "refresh failed")
+        #expect(await coordinator.purchase(lifetimeProduct) == .pending)
+        #expect(controller.error == nil)
+        #expect(purchaseCalls.withLock { $0 } == 2)
+    }
     #endif
 }
 

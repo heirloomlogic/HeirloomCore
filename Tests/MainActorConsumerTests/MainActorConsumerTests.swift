@@ -83,6 +83,8 @@ struct MainActorConsumerTests {
         #expect(paywall.isRestoring == true)
         await restoreTask?.value
         #expect(paywall.isRestoring == false)
+        paywall.clearError()
+        #expect(paywall.error == nil)
         let mirror = EntitlementMirror(snapshot: paywall.snapshot)
         let now = Date(timeIntervalSince1970: 1_700_000_000)
         #expect(mirror == EntitlementMirror(isUnlocked: true, trialEndsAt: nil))
