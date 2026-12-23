@@ -468,6 +468,7 @@ public actor StoreKitPaywallService: PaywallService, RedeemableProductIDProvider
                 for attempt in 0..<8 {
                     try Task.checkCancellation()
                     let startEpoch = reconcileCacheClearIfNeeded()
+                    let startSyncEpoch = syncEpoch
                     let generation = beginEvaluation()
                     let included =
                         (attempt == 0 && startEpoch == purchaseEpoch && shouldPreserveInFlight
@@ -484,6 +485,10 @@ public actor StoreKitPaywallService: PaywallService, RedeemableProductIDProvider
                         committedGeneration = generation
                         latestCommittedSnapshot = snapshot
                         broadcast(snapshot)
+                        return .purchased(snapshot)
+                    }
+                    if syncEpoch == startSyncEpoch {
+                        return .purchased(latestCommittedSnapshot ?? lastBroadcast ?? snapshot)
                     }
                     return .purchased(snapshot)
                 }

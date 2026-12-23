@@ -4161,6 +4161,80 @@ struct StoreKitPaywallServiceTests {
         let postClear = try await service.customerInfo()
         #expect(postClear.hasPermanentLicense == false)
     }
+
+    @Test("completePurchase returns latestCommittedSnapshot when superseded by a concurrent newer evaluation")
+    func completePurchaseReturnsLatestCommittedSnapshotWhenSuperseded() async throws {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let appTxEntered = AsyncStream<Void>.makeStream()
+        let appTxGate = SleepGate()
+        defer { Task { await appTxGate.release() } }
+        let shouldPauseAppTx = Mutex(false)
+
+        let backend = FakeStoreKitBackend(
+            onAppTransaction: {
+                let pause = shouldPauseAppTx.withLock { flag -> Bool in
+                    guard flag else { return false }
+                    flag = false
+                    return true
+                }
+                guard pause else { return }
+                appTxEntered.continuation.yield(())
+                try? await appTxGate.wait()
+            }
+        )
+        let config = StoreKitPaywallConfiguration {
+            Subscription("com.example.monthly")
+            Lifetime("com.example.lifetime")
+            Grandfather(iOSBuildBefore: "100", macOSVersionBefore: "2.0")
+        }
+        let service = StoreKitPaywallService(
+            configuration: config,
+            backend: backend,
+            now: { now }
+        )
+
+        // Attach a stream subscriber and drain its initial .free snapshot before arming the pause.
+        var iterator = service.customerInfoStream().makeAsyncIterator()
+        let initial = try #require(await iterator.next())
+        #expect(initial == .free)
+
+        let monthlyTx = StoreKitTransactionRecord(
+            id: 501,
+            productID: "com.example.monthly",
+            productType: .autoRenewable,
+            purchaseDate: now,
+            expirationDate: now.addingTimeInterval(30 * 86_400)
+        )
+        let lifetimeTx = StoreKitTransactionRecord(
+            id: 502,
+            productID: "com.example.lifetime",
+            productType: .nonConsumable,
+            purchaseDate: now
+        )
+        await backend.setNextPurchaseOutcome(.success(monthlyTx))
+        shouldPauseAppTx.withLock { $0 = true }
+
+        let purchaseTask = Task { try await service.purchase("com.example.monthly") }
+        try await awaitSignal(appTxEntered.stream)
+
+        // A concurrent newer evaluation commits both subscription and lifetime before completePurchase resumes.
+        await backend.setEntitlements([monthlyTx, lifetimeTx])
+        let newer = try await service.customerInfo()
+        let expected = EntitlementSnapshot(isPro: true, hasPermanentLicense: true)
+        #expect(newer == expected)
+
+        let streamed = try #require(await iterator.next())
+        #expect(streamed == expected)
+
+        // Release completePurchase's older evaluation (which only saw monthlyTx without lifetimeTx).
+        await appTxGate.release()
+        let result = try await purchaseTask.value
+        guard case .purchased(let purchasedSnapshot) = result else {
+            Issue.record("Expected .purchased, got \(result)")
+            return
+        }
+        #expect(purchasedSnapshot == expected)
+    }
     #endif
 }
 
