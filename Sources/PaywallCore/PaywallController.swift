@@ -263,7 +263,7 @@ public final class PaywallController {
     /// task is already cancelled.
     public func refresh() async {
         guard !Task.isCancelled else { return }
-        error = nil
+        clearError()
         let generation = requests.beginRead()
         syncRequestFlags()
         let service = self.service
@@ -303,6 +303,13 @@ public final class PaywallController {
         return Task { @MainActor [weak self] in
             guard let self else { return }
             await self.completeRestore(generation: generation)
+        }
+    }
+
+    /// Clears ``error`` without triggering a refresh or restore.
+    public func clearError() {
+        if error != nil {
+            error = nil
         }
     }
 
@@ -414,6 +421,7 @@ public final class PaywallController {
         guard activePurchase == nil, !isRedeemingCode, !requests.isRestoring else {
             return nil
         }
+        clearError()
         nextPurchaseToken &+= 1
         let token = PurchaseToken(rawValue: nextPurchaseToken)
         activePurchase = ActivePurchase(
@@ -564,7 +572,7 @@ public final class PaywallController {
         isRedeemingCode = false
         isPurchasing = false
         syncBusyState()
-        error = nil
+        clearError()
         requestedReason = nil
         clearExternalRedemptionState()
         _ = service.clearCache()
@@ -579,7 +587,7 @@ public final class PaywallController {
 
     private func beginRestoreIfAllowed() -> UUID? {
         guard !Task.isCancelled, !isPurchasing, !isRedeemingCode, !isRestoring else { return nil }
-        error = nil
+        clearError()
         let generation = requests.beginRestore()
         syncRequestFlags()
         return generation
@@ -666,7 +674,7 @@ public final class PaywallController {
         requests.acceptResult()
         snapshot = nextSnapshot
         syncRequestFlags()
-        error = nil
+        clearError()
         if !snapshotObservers.isEmpty {
             for observer in Array(snapshotObservers.values) {
                 observer(previous, nextSnapshot)

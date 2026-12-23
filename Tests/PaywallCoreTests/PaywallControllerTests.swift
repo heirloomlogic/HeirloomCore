@@ -5,6 +5,7 @@
 
 import Foundation
 import KeyValueStorage
+import Observation
 import Synchronization
 import Testing
 
@@ -608,6 +609,112 @@ struct PaywallControllerTests {
         #expect(ResilientPaywallService.cachedSnapshot(from: store, now: now) == nil)
         #expect(controller.endPurchasing(token) == true)
     }
+
+    @Test("clearError clears failed refresh and restore errors and is a no-op when error is already nil")
+    func clearErrorSemantics() async {
+        let refreshCalls = Mutex(0)
+        let restoreCalls = Mutex(0)
+        let service = CallbackPaywallService(
+            onCustomerInfo: {
+                refreshCalls.withLock { $0 += 1 }
+                throw PaywallTestFailureError(message: "refresh failed")
+            },
+            onRestore: {
+                restoreCalls.withLock { $0 += 1 }
+                throw PaywallTestFailureError(message: "restore failed")
+            }
+        )
+        let controller = PaywallController(service: service, openURL: { _ in })
+
+        func errorMutationCount(during action: () -> Void) -> Int {
+            let changes = Mutex(0)
+            withObservationTracking {
+                _ = controller.error
+            } onChange: {
+                changes.withLock { $0 += 1 }
+            }
+            action()
+            return changes.withLock { $0 }
+        }
+
+        // Calling clearError() when error is already nil is safe and does not emit an observation mutation.
+        #expect(errorMutationCount { controller.clearError() } == 0)
+        #expect(controller.error == nil)
+
+        // Clears a failed refresh() error without calling the service again.
+        await controller.refresh()
+        #expect(controller.error == "refresh failed")
+        #expect(refreshCalls.withLock { $0 } == 1)
+        #expect(errorMutationCount { controller.clearError() } == 1)
+        #expect(controller.error == nil)
+        #expect(refreshCalls.withLock { $0 } == 1)
+        #expect(restoreCalls.withLock { $0 } == 0)
+
+        // Clears a failed restore() error, and a subsequent clearError() is a no-op.
+        await controller.restore()
+        #expect(controller.error == "restore failed")
+        #expect(restoreCalls.withLock { $0 } == 1)
+        #expect(errorMutationCount { controller.clearError() } == 1)
+        #expect(controller.error == nil)
+
+        #expect(errorMutationCount { controller.clearError() } == 0)
+        #expect(controller.error == nil)
+        #expect(refreshCalls.withLock { $0 } == 1)
+        #expect(restoreCalls.withLock { $0 } == 1)
+    }
+
+    @Test("beginPurchasing clears error on success and preserves error when rejected by busy state")
+    func beginPurchasingClearsAndPreservesError() async throws {
+        let restoreGate = AsyncGate()
+        let service = CallbackPaywallService(
+            onCustomerInfo: { throw PaywallTestFailureError(message: "refresh failed") },
+            onRestore: {
+                await restoreGate.wait()
+                throw PaywallTestFailureError(message: "restore failed")
+            }
+        )
+        let controller = PaywallController(service: service, openURL: { _ in })
+
+        // 1. Successful beginPurchasing() clears a failed refresh error synchronously.
+        await controller.refresh()
+        #expect(controller.error == "refresh failed")
+        let token1 = try #require(controller.beginPurchasing())
+        #expect(controller.error == nil)
+
+        // 2. Rejected by active purchase preserves a newly surfaced refresh error.
+        await controller.refresh()
+        #expect(controller.error == "refresh failed")
+        #expect(controller.beginPurchasing() == nil)
+        #expect(controller.error == "refresh failed")
+        #expect(controller.endPurchasing(token1) == true)
+
+        // 3. Rejected by active offer-code redemption preserves controller.error.
+        let redeemToken = controller.beginRedeemingCode()
+        #expect(controller.beginPurchasing() == nil)
+        #expect(controller.error == "refresh failed")
+        controller.endRedeemingCode(redeemToken)
+
+        // 4. Rejected by active restore preserves controller.error.
+        let restoreTask = Task { await controller.restore() }
+        await restoreGate.waitUntilParked()
+        await controller.refresh()
+        #expect(controller.error == "refresh failed")
+        #expect(controller.beginPurchasing() == nil)
+        #expect(controller.error == "refresh failed")
+
+        // 5. After restore fails, successful beginPurchasing() clears the restore error synchronously.
+        await restoreGate.release()
+        await restoreTask.value
+        #expect(controller.error == "restore failed")
+        let token2 = try #require(controller.beginPurchasing())
+        #expect(controller.error == nil)
+        #expect(controller.endPurchasing(token2) == true)
+    }
+}
+
+private struct PaywallTestFailureError: Error, LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
 }
 
 private struct CallbackStreamPaywallService: PaywallService {
