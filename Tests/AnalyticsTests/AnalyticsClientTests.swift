@@ -192,7 +192,9 @@ struct AnalyticsClientTests {
         client.track("blocker")
         try? await stalling.trackStarted()
         client.syncIdentity(AnalyticsIdentity(userID: "u1", userProperties: ["a": .int(1), "b": .int(2)]))
-        client.syncIdentity(AnalyticsIdentity(userID: "u1", userProperties: ["a": .int(1), "b": .int(2), "c": .int(3)]))
+        client.syncIdentity(
+            AnalyticsIdentity(userID: "u1", userProperties: ["a": .int(1), "b": .int(2), "c": .int(3)])
+        )
         for i in 0..<ServiceCallQueue.identityCapacity - 1 {
             client.alias(newID: "alias-\(i)")
         }
