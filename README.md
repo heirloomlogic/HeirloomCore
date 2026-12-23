@@ -93,8 +93,8 @@ struct RootView: View {
         ContentView()
             .task { paywall.startObserving() }
             .storeKitPaywallService(storeKit)
-            .paywallSheet(controller: paywall) {
-                UnlockSheet(reason: paywall.requestedReason)
+            .paywallSheet(controller: paywall) { reason in
+                UnlockSheet(reason: reason)
             }
     }
 }

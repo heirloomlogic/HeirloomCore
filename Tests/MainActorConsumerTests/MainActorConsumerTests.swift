@@ -110,6 +110,14 @@ struct MainActorConsumerTests {
         let declined = await decliningPaywall.openRedeemCode(appID: "1234567890")
         #expect(declined == false)
         #expect(decliningPaywall.isAwaitingExternalRedemption == false)
+        #if canImport(SwiftUI)
+        _ = Text("Root").paywallSheet(controller: paywall) {
+            Text("Upgrade")
+        }
+        _ = Text("Root").paywallSheet(controller: paywall) { reason in
+            Text(reason)
+        }
+        #endif
 
         #if canImport(StoreKit)
         #expect(RedeemCodeCancellation.isCancellation(StoreKitError.userCancelled) == true)
