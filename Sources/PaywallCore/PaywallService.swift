@@ -35,6 +35,22 @@ package protocol RedeemableProductIDProvider: Sendable {
     var configuredProductIDs: Set<String>? { get }
 }
 
+package struct EntitlementCacheFence: Hashable, Sendable {
+    let epoch: UInt64
+}
+
+package protocol EntitlementCacheRecording: Sendable {
+    func captureCacheFence() -> EntitlementCacheFence
+
+    func isCacheFenceCurrent(_ fence: EntitlementCacheFence) -> Bool
+
+    @discardableResult
+    func recordEntitlement(
+        _ snapshot: EntitlementSnapshot,
+        fence: EntitlementCacheFence
+    ) -> Bool
+}
+
 /// Test/preview service that returns configurable entitlement snapshots.
 public struct MockPaywallService: PaywallService, Equatable, Hashable {
     private let snapshot: EntitlementSnapshot

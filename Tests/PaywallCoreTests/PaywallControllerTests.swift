@@ -560,6 +560,54 @@ struct PaywallControllerTests {
         #expect(controller.hasPermanentLicense == true)
         #expect(restoreCalls.withLock { $0 } == 2)
     }
+
+    @Test("applyPurchasedSnapshot persists into ResilientPaywallService cache and honors clearCache fences")
+    func applyPurchasedSnapshotPersistsAndHonorsClearCacheFence() async throws {
+        struct OfflineError: Error {}
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let store = InMemoryKeyValueStore()
+        let base = CallbackPaywallService(
+            onCustomerInfo: { throw OfflineError() },
+            onRestore: { throw OfflineError() }
+        )
+        let resilient = ResilientPaywallService(
+            base: base,
+            store: store,
+            maxAttempts: 1,
+            now: { now }
+        )
+        let controller = PaywallController(
+            service: resilient,
+            hydratedFrom: store,
+            now: now,
+            openURL: { _ in }
+        )
+
+        // Direct applyPurchasedSnapshot persists synchronously into ResilientPaywallService's cache.
+        let paid = EntitlementSnapshot(isPro: true, hasPermanentLicense: true)
+        controller.request(reason: "onboarding")
+        controller.applyPurchasedSnapshot(paid, dismissIfUnlocked: true)
+        #expect(controller.snapshot == paid)
+        #expect(controller.isPresented == false)
+
+        let hydrated = ResilientPaywallService.cachedSnapshot(from: store, now: now)
+        #expect(hydrated?.hasPermanentLicense == true)
+        #expect(hydrated?.isPro == true)
+
+        // Pre-clearCache() in-flight purchase must neither resurrect the Keychain cache nor diverge controller state.
+        controller.reset()
+        #expect(ResilientPaywallService.cachedSnapshot(from: store, now: now) == nil)
+        let token = try #require(controller.beginPurchasing())
+        #expect(resilient.clearCache() == true)
+        #expect(controller.isActivePurchase(token) == false)
+
+        controller.request(reason: "post-clear")
+        controller.applyPurchasedSnapshot(paid, dismissIfUnlocked: true)
+        #expect(controller.snapshot == .free)
+        #expect(controller.isPresented == true)
+        #expect(ResilientPaywallService.cachedSnapshot(from: store, now: now) == nil)
+        #expect(controller.endPurchasing(token) == true)
+    }
 }
 
 private struct CallbackStreamPaywallService: PaywallService {

@@ -805,11 +805,16 @@ public final class StoreKitPurchaseCoordinator {
             }
             switch result {
             case .purchased(let snapshot):
+                guard
+                    controller.applyPurchasedSnapshot(
+                        snapshot,
+                        for: token,
+                        dismissIfUnlocked: dismissPaywallOnUnlock
+                    )
+                else {
+                    return nil
+                }
                 notice = nil
-                controller.applyPurchasedSnapshot(
-                    snapshot,
-                    dismissIfUnlocked: dismissPaywallOnUnlock
-                )
                 return .purchased(snapshot)
             case .pending:
                 notice = .pendingApproval

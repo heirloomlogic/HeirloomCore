@@ -132,7 +132,19 @@ struct MainActorConsumerTests {
             isPro: true,
             hasPermanentLicense: true
         )
-        let purchaseController = PaywallController(service: mockStoreKitService, openURL: { _ in })
+        let resilientStore = InMemoryKeyValueStore()
+        let resilientService = ResilientPaywallService(
+            base: mockStoreKitService,
+            store: resilientStore,
+            maxAttempts: 1,
+            now: { now }
+        )
+        let purchaseController = PaywallController(
+            service: resilientService,
+            hydratedFrom: resilientStore,
+            now: now,
+            openURL: { _ in }
+        )
         #expect(purchaseController.isPurchasing == false)
         #expect(purchaseController.isBusy == false)
         let purchaseCoordinator = StoreKitPurchaseCoordinator(
@@ -146,6 +158,19 @@ struct MainActorConsumerTests {
         let purchaseOutcome = await purchaseCoordinator.purchase(sampleProduct)
         #expect(purchaseOutcome == .purchased(EntitlementSnapshot(isPro: true, hasPermanentLicense: true)))
         #expect(purchaseController.isPaid == true)
+        let hydratedPurchaseController = PaywallController(
+            service: ResilientPaywallService(
+                base: MockPaywallService(),
+                store: resilientStore,
+                maxAttempts: 1,
+                now: { now }
+            ),
+            hydratedFrom: resilientStore,
+            now: now,
+            openURL: { _ in }
+        )
+        #expect(hydratedPurchaseController.hasPermanentLicense == true)
+        #expect(hydratedPurchaseController.isPaid == true)
         let startedPurchase = purchaseCoordinator.startPurchase(sampleProduct.id)
         #expect(purchaseCoordinator.isPurchasing == true)
         let startedOutcome = await startedPurchase?.value
